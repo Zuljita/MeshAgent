@@ -549,12 +549,13 @@ function monitorinfo()
             var child = require('child_process').execFile('/bin/sh', ['sh']);
             child.stdout.str = '';
             child.stdout.on('data', function (chunk) { this.str += chunk.toString(); });
-            child.stdin.write("ps -e -o uid -o cmd | grep X | grep " + uid + " | tr '\\n' '`' | awk '{ xl=split($2,x,\"/\"); print x[xl]; }'\nexit\n");
+            child.stdin.write("ps -e -o uid -o cmd | grep -E 'X|wayland' | grep " + uid + " | tr '\\n' '`' | awk '{ xl=split($2,x,\"/\"); print x[xl]; }'\nexit\n");
             child.waitExit();
             if(child.stdout.str.trim() != '')
             {
                 if (info == null) { info = {}; }
-                info.xdm = child.stdout.str.trim().toLowerCase();
+                var xdm = child.stdout.str.trim().toLowerCase();
+                if (xdm.indexOf('wayland') != -1) { info.xdm = 'wayland'; } else { info.xdm = xdm; }
             }
             return (info);
         }

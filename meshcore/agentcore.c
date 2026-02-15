@@ -1229,6 +1229,7 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 
 #if defined(WIN32) || (defined(_POSIX) && !defined(__APPLE__))
 	int TSID = duk_is_number(ctx, 0) ? duk_require_int(ctx, 0) : -1;
+	int nodeId = duk_is_number(ctx, 1) ? duk_require_int(ctx, 1) : -1;
 #endif
 
 #if !defined(WIN32) && !defined(__APPLE__)
@@ -1368,12 +1369,11 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 						updateDisplay = Duktape_GetStringPropertyValue(ctx, -1, "display", NULL);
 						xdm = Duktape_GetStringPropertyValue(ctx, -1, "xdm", "");
 
-						if (strcmp(xdm, "xwayland") == 0)
+						if (strcmp(xdm, "xwayland") == 0 || strcmp(xdm, "wayland") == 0)
 						{
-							ILibDuktape_MeshAgent_RemoteDesktop_SendError(ptrs, "This platform is configured to use Xwayland");
-							ILibDuktape_MeshAgent_RemoteDesktop_SendError(ptrs, "please modify config to use Xorg");
-							duk_pop(ctx);
-							return(1);
+							// For now, we still warn that it's Wayland, but we allow it to proceed
+							// so that we can implement Wayland support in the KVM slave.
+							Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Wayland/Xwayland detected. Proceeding with KVM setup.");
 						}
 
 						if (console_uid != 0 && updateXAuth == NULL)
@@ -1408,7 +1408,7 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 		}
 
 		Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Using uid: %d, XAUTHORITY: %s\n", console_uid, getenv("XAUTHORITY") == NULL ? updateXAuth : getenv("XAUTHORITY"));
-		ptrs->kvmPipe = kvm_relay_setup(agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, console_uid, updateXAuth, updateDisplay);
+		ptrs->kvmPipe = kvm_relay_setup(agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, console_uid, updateXAuth, updateDisplay, nodeId);
 		if (needPop!= 0) {duk_pop(ctx); }
 	#endif
 #endif

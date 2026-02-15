@@ -406,6 +406,135 @@ int getTileAt(int x, int y, void** buffer, long long *bufferSize, void *desktop,
 }
 
 
+// SPA Video Formats (from spa/param/video/format.h)
+#define MESH_SPA_VIDEO_FORMAT_RGBx 7
+#define MESH_SPA_VIDEO_FORMAT_BGRx 8
+#define MESH_SPA_VIDEO_FORMAT_xRGB 9
+#define MESH_SPA_VIDEO_FORMAT_xBGR 10
+#define MESH_SPA_VIDEO_FORMAT_RGBA 11
+#define MESH_SPA_VIDEO_FORMAT_BGRA 12
+#define MESH_SPA_VIDEO_FORMAT_RGB  15
+#define MESH_SPA_VIDEO_FORMAT_BGR  16
+#define MESH_SPA_VIDEO_FORMAT_NV12 24
+
+// Get screen buffer from PipeWire data with format conversion
+int getScreenBufferFromPipeWire(char **desktop, long long *desktopsize, void *data, int width, int height, int stride, int format)
+{
+	long long size = adjust_screen_size(SCREEN_WIDTH) * adjust_screen_size(SCREEN_HEIGHT) * 3;
+	int row, col, i, width_padding_size = 0, height_padding_size = 0;
+	char *output;
+	unsigned char *input = (unsigned char *)data;
+
+	if (*desktopsize != size) {
+		if (*desktop != NULL) { free(*desktop); }
+		*desktopsize = size;
+		if ((*desktop = (char *) malloc (*desktopsize + 4)) == NULL) ILIBCRITICALEXIT(254);
+	}
+
+	output = *desktop;
+
+	for (row = 0; row < height; row++) {
+		unsigned char *row_ptr = input + (row * stride);
+		for (col = 0; col < width; col++) {
+			switch (format) {
+				case MESH_SPA_VIDEO_FORMAT_RGBx:
+				case MESH_SPA_VIDEO_FORMAT_RGBA:
+					*output++ = row_ptr[0]; // R
+					*output++ = row_ptr[1]; // G
+					*output++ = row_ptr[2]; // B
+					row_ptr += 4;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_BGRx:
+				case MESH_SPA_VIDEO_FORMAT_BGRA:
+					*output++ = row_ptr[2]; // R
+					*output++ = row_ptr[1]; // G
+					*output++ = row_ptr[0]; // B
+					row_ptr += 4;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_xRGB:
+					*output++ = row_ptr[1]; // R
+					*output++ = row_ptr[2]; // G
+					*output++ = row_ptr[3]; // B
+					row_ptr += 4;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_xBGR:
+					*output++ = row_ptr[3]; // R
+					*output++ = row_ptr[2]; // G
+					*output++ = row_ptr[1]; // B
+					row_ptr += 4;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_RGB:
+					*output++ = row_ptr[0];
+					*output++ = row_ptr[1];
+					*output++ = row_ptr[2];
+					row_ptr += 3;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_BGR:
+					*output++ = row_ptr[2];
+					*output++ = row_ptr[1];
+					*output++ = row_ptr[0];
+					row_ptr += 3;
+					break;
+				case MESH_SPA_VIDEO_FORMAT_NV12:
+				{
+					// NV12 to RGB conversion (BT.601)
+					// Y plane is at 'data', UV plane starts at height * stride
+					// UV plane is interleaved: U, V, U, V...
+					
+					// Pointers
+					unsigned char *y_ptr = input + (row * stride) + col;
+					unsigned char *uv_ptr = input + (height * stride) + ((row / 2) * stride) + ((col / 2) * 2);
+					
+					int y_val = *y_ptr;
+					int u_val = *uv_ptr;
+					int v_val = *(uv_ptr + 1);
+					
+					int c = y_val - 16;
+					int d = u_val - 128;
+					int e = v_val - 128;
+					
+					int r = (298 * c           + 409 * e + 128) >> 8;
+					int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+					int b = (298 * c + 516 * d           + 128) >> 8;
+					
+					*output++ = (unsigned char)(r < 0 ? 0 : (r > 255 ? 255 : r)); // R
+					*output++ = (unsigned char)(g < 0 ? 0 : (g > 255 ? 255 : g)); // G
+					*output++ = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b)); // B
+					
+					// row_ptr increment is not used for NV12 in this structure, 
+					// but the outer loop increments by col, so we are good.
+					break;
+				}
+				default:
+					// Default to BGRx if unknown but 4bpp
+					*output++ = row_ptr[2];
+					*output++ = row_ptr[1];
+					*output++ = row_ptr[0];
+					row_ptr += 4;
+					break;
+			}
+		}
+
+		width_padding_size = (adjust_screen_size(SCREEN_WIDTH) - width) * 3;
+		if (width_padding_size != 0) {
+			for (i = 0; i < width_padding_size; i++) {
+				*output++ = 0;
+			}
+		}
+	}
+
+	height_padding_size = adjust_screen_size(SCREEN_HEIGHT) - height;
+	if (height_padding_size != 0) {
+		for (row = 0; row < height_padding_size; row++) {
+			for (col = 0; col < (width * 3) + width_padding_size; col++) {
+				*output++ = 0;
+			}
+		}
+	}
+
+	return 0;
+}
+
 // Get screen buffer from the XImage structure
 int getScreenBuffer(char **desktop, long long *desktopsize, XImage *image)
 {

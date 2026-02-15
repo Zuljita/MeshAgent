@@ -17,8 +17,165 @@ limitations under the License.
 #include "linux_events.h"
 #include "microstack/ILibParsers.h"
 #include "meshcore/meshdefines.h"
+#include <linux/uinput.h>
+#include <fcntl.h>
 
+int g_uinput_fd = -1;
 
+struct uinput_keymap_t {
+	unsigned short keycode;
+	unsigned char vk;
+};
+
+static struct uinput_keymap_t g_uinput_keymap[] = {
+	{ KEY_BACKSPACE,    VK_BACK },
+	{ KEY_TAB,          VK_TAB },
+	{ KEY_ENTER,        VK_RETURN },
+	{ KEY_ESC,          VK_ESCAPE },
+	{ KEY_SPACE,        VK_SPACE },
+	{ KEY_PAGEUP,       VK_PRIOR },
+	{ KEY_PAGEDOWN,     VK_NEXT },
+	{ KEY_END,          VK_END },
+	{ KEY_HOME,         VK_HOME },
+	{ KEY_LEFT,         VK_LEFT },
+	{ KEY_UP,           VK_UP },
+	{ KEY_RIGHT,        VK_RIGHT },
+	{ KEY_DOWN,         VK_DOWN },
+	{ KEY_INSERT,       VK_INSERT },
+	{ KEY_DELETE,       VK_DELETE },
+	{ KEY_0,            VK_0 },
+	{ KEY_1,            VK_1 },
+	{ KEY_2,            VK_2 },
+	{ KEY_3,            VK_3 },
+	{ KEY_4,            VK_4 },
+	{ KEY_5,            VK_5 },
+	{ KEY_6,            VK_6 },
+	{ KEY_7,            VK_7 },
+	{ KEY_8,            VK_8 },
+	{ KEY_9,            VK_9 },
+	{ KEY_A,            VK_A },
+	{ KEY_B,            VK_B },
+	{ KEY_C,            VK_C },
+	{ KEY_D,            VK_D },
+	{ KEY_E,            VK_E },
+	{ KEY_F,            VK_F },
+	{ KEY_G,            VK_G },
+	{ KEY_H,            VK_H },
+	{ KEY_I,            VK_I },
+	{ KEY_J,            VK_J },
+	{ KEY_K,            VK_K },
+	{ KEY_L,            VK_L },
+	{ KEY_M,            VK_M },
+	{ KEY_N,            VK_N },
+	{ KEY_O,            VK_O },
+	{ KEY_P,            VK_P },
+	{ KEY_Q,            VK_Q },
+	{ KEY_R,            VK_R },
+	{ KEY_S,            VK_S },
+	{ KEY_T,            VK_T },
+	{ KEY_U,            VK_U },
+	{ KEY_V,            VK_V },
+	{ KEY_W,            VK_W },
+	{ KEY_X,            VK_X },
+	{ KEY_Y,            VK_Y },
+	{ KEY_Z,            VK_Z },
+	{ KEY_LEFTMETA,     VK_LWIN },
+	{ KEY_RIGHTMETA,    VK_RWIN },
+	{ KEY_COMPOSE,      VK_APPS },
+	{ KEY_KP0,          VK_NUMPAD0 },
+	{ KEY_KP1,          VK_NUMPAD1 },
+	{ KEY_KP2,          VK_NUMPAD2 },
+	{ KEY_KP3,          VK_NUMPAD3 },
+	{ KEY_KP4,          VK_NUMPAD4 },
+	{ KEY_KP5,          VK_NUMPAD5 },
+	{ KEY_KP6,          VK_NUMPAD6 },
+	{ KEY_KP7,          VK_NUMPAD7 },
+	{ KEY_KP8,          VK_NUMPAD8 },
+	{ KEY_KP9,          VK_NUMPAD9 },
+	{ KEY_KPASTERISK,   VK_MULTIPLY },
+	{ KEY_KPPLUS,       VK_ADD },
+	{ KEY_KPMINUS,      VK_SUBTRACT },
+	{ KEY_KPDOT,        VK_DECIMAL },
+	{ KEY_KPSLASH,      VK_DIVIDE },
+	{ KEY_F1,           VK_F1 },
+	{ KEY_F2,           VK_F2 },
+	{ KEY_F3,           VK_F3 },
+	{ KEY_F4,           VK_F4 },
+	{ KEY_F5,           VK_F5 },
+	{ KEY_F6,           VK_F6 },
+	{ KEY_F7,           VK_F7 },
+	{ KEY_F8,           VK_F8 },
+	{ KEY_F9,           VK_F9 },
+	{ KEY_F10,          VK_F10 },
+	{ KEY_F11,          VK_F11 },
+	{ KEY_F12,          VK_F12 },
+	{ KEY_F13,          VK_F13 },
+	{ KEY_F14,          VK_F14 },
+	{ KEY_F15,          VK_F15 },
+	{ KEY_F16,          VK_F16 },
+	{ KEY_F17,          VK_F17 },
+	{ KEY_F18,          VK_F18 },
+	{ KEY_F19,          VK_F19 },
+	{ KEY_F20,          VK_F20 },
+	{ KEY_F21,          VK_F21 },
+	{ KEY_F22,          VK_F22 },
+	{ KEY_F23,          VK_F23 },
+	{ KEY_F24,          VK_F24 },
+	{ KEY_NUMLOCK,      VK_NUMLOCK },
+	{ KEY_SCROLLLOCK,   VK_SCROLL },
+	{ KEY_LEFTSHIFT,    VK_LSHIFT },
+	{ KEY_RIGHTSHIFT,   VK_RSHIFT },
+	{ KEY_LEFTCTRL,     VK_LCONTROL },
+	{ KEY_RIGHTCTRL,    VK_RCONTROL },
+	{ KEY_LEFTALT,      VK_LMENU },
+	{ KEY_RIGHTALT,     VK_RMENU },
+	{ KEY_CAPSLOCK,     VK_CAPITAL },
+};
+static const int g_uinput_keymapLen = sizeof(g_uinput_keymap) / sizeof(struct uinput_keymap_t);
+
+void uinput_init()
+{
+	struct uinput_user_dev uidev;
+	int i;
+
+	g_uinput_fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+	if (g_uinput_fd < 0) return;
+
+	ioctl(g_uinput_fd, UI_SET_EVBIT, EV_KEY);
+	for (i = 0; i < g_uinput_keymapLen; i++) ioctl(g_uinput_fd, UI_SET_KEYBIT, g_uinput_keymap[i].keycode);
+	
+	ioctl(g_uinput_fd, UI_SET_KEYBIT, BTN_LEFT);
+	ioctl(g_uinput_fd, UI_SET_KEYBIT, BTN_RIGHT);
+	ioctl(g_uinput_fd, UI_SET_KEYBIT, BTN_MIDDLE);
+
+	ioctl(g_uinput_fd, UI_SET_EVBIT, EV_ABS);
+	ioctl(g_uinput_fd, UI_SET_ABSBIT, ABS_X);
+	ioctl(g_uinput_fd, UI_SET_ABSBIT, ABS_Y);
+
+	memset(&uidev, 0, sizeof(uidev));
+	snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "MeshCentral Virtual Input");
+	uidev.id.bustype = BUS_USB;
+	uidev.id.vendor  = 0x1;
+	uidev.id.product = 0x1;
+	uidev.id.version = 1;
+	uidev.absmin[ABS_X] = 0;
+	uidev.absmax[ABS_X] = 32767;
+	uidev.absmin[ABS_Y] = 0;
+	uidev.absmax[ABS_Y] = 32767;
+
+	if (write(g_uinput_fd, &uidev, sizeof(uidev)) < 0) { close(g_uinput_fd); g_uinput_fd = -1; return; }
+	if (ioctl(g_uinput_fd, UI_DEV_CREATE) < 0) { close(g_uinput_fd); g_uinput_fd = -1; return; }
+}
+
+void uinput_close()
+{
+	if (g_uinput_fd >= 0)
+	{
+		ioctl(g_uinput_fd, UI_DEV_DESTROY);
+		close(g_uinput_fd);
+		g_uinput_fd = -1;
+	}
+}
 
 static const int g_keymapLen = 96; // Modify this when you change anything in g_keymap.
 extern int change_display;
@@ -135,6 +292,9 @@ static struct keymap_t g_keymap[] = {
 	{ XK_apostrophe,	   VK_OEM_7 }
 };
 
+extern int SCREEN_WIDTH;
+extern int SCREEN_HEIGHT;
+
 void MouseAction(double absX, double absY, int button, short wheel, Display *display)
 {
 	if (change_display) {
@@ -143,6 +303,70 @@ void MouseAction(double absX, double absY, int button, short wheel, Display *dis
 	
 	if (button == 0x88) {
 		// Double click, do nothing on Linux.
+		return;
+	}
+
+	if (g_uinput_fd >= 0)
+	{
+		struct input_event ev[6];
+		int i = 0;
+		int width = SCREEN_WIDTH;
+		int height = SCREEN_HEIGHT;
+
+		if (display != NULL)
+		{
+			width = DisplayWidth(display, DefaultScreen(display));
+			height = DisplayHeight(display, DefaultScreen(display));
+		}
+
+		memset(ev, 0, sizeof(ev));
+
+		ev[i].type = EV_ABS;
+		ev[i].code = ABS_X;
+		ev[i].value = (int)((absX * 32767) / (double)(width > 0 ? width : 1));
+		i++;
+
+		ev[i].type = EV_ABS;
+		ev[i].code = ABS_Y;
+		ev[i].value = (int)((absY * 32767) / (double)(height > 0 ? height : 1));
+		i++;
+
+		if (button != 0)
+		{
+			int btn = 0;
+			int down = 1;
+			switch (button)
+			{
+				case MOUSEEVENTF_LEFTDOWN: btn = BTN_LEFT; break;
+				case MOUSEEVENTF_RIGHTDOWN: btn = BTN_RIGHT; break;
+				case MOUSEEVENTF_MIDDLEDOWN: btn = BTN_MIDDLE; break;
+				case MOUSEEVENTF_LEFTUP: btn = BTN_LEFT; down = 0; break;
+				case MOUSEEVENTF_RIGHTUP: btn = BTN_RIGHT; down = 0; break;
+				case MOUSEEVENTF_MIDDLEUP: btn = BTN_MIDDLE; down = 0; break;
+			}
+			if (btn != 0)
+			{
+				ev[i].type = EV_KEY;
+				ev[i].code = btn;
+				ev[i].value = down;
+				i++;
+			}
+		}
+
+		if (wheel != 0)
+		{
+			ev[i].type = EV_REL;
+			ev[i].code = REL_WHEEL;
+			ev[i].value = (wheel > 0 ? 1 : -1);
+			i++;
+		}
+
+		ev[i].type = EV_SYN;
+		ev[i].code = SYN_REPORT;
+		ev[i].value = 0;
+		i++;
+
+		write(g_uinput_fd, ev, sizeof(struct input_event) * i);
 		return;
 	}
 
@@ -204,6 +428,32 @@ void KeyAction(unsigned char vk, int up, Display *display)
 	unsigned int keycode = 0;
 	if (up == 4) { up = 0; }
 
+	if (g_uinput_fd >= 0)
+	{
+		unsigned short code = 0;
+		for (i = 0; i < g_uinput_keymapLen; i++)
+		{
+			if (g_uinput_keymap[i].vk == vk)
+			{
+				code = g_uinput_keymap[i].keycode;
+				break;
+			}
+		}
+		if (code != 0)
+		{
+			struct input_event ev[2];
+			memset(ev, 0, sizeof(ev));
+			ev[0].type = EV_KEY;
+			ev[0].code = code;
+			ev[0].value = !up;
+			ev[1].type = EV_SYN;
+			ev[1].code = SYN_REPORT;
+			ev[1].value = 0;
+			write(g_uinput_fd, ev, sizeof(ev));
+		}
+		if (vk == VK_SHIFT) { SHIFT_STATE = !up; }
+		return;
+	}
 
 	if (up && (vk == 0x14 || vk == 0x90 || vk == 0x91))
 	{
