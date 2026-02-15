@@ -118,14 +118,17 @@ static const struct pw_stream_events stream_events = {
 int pw_client_init() {
     if (pw_lib.lib != NULL) return 1;
 
-    const char* paths[] = { "libpipewire-0.3.so.0", "/run/current-system/sw/lib/libpipewire-0.3.so.0", "/usr/lib/libpipewire-0.3.so.0", NULL };
-    for (int i = 0; paths[i] != NULL; i++) {
-        pw_lib.lib = dlopen(paths[i], RTLD_LAZY);
-        if (pw_lib.lib) break;
-    }
+    char* override_path = getenv("MESHAGENT_PIPEWIRE_LIB");
+    const char* lib_name = override_path ? override_path : "libpipewire-0.3.so.0";
+
+    if (logFile) fprintf(logFile, "KVM: Loading PipeWire library (%s)...\n", lib_name);
+    pw_lib.lib = dlopen(lib_name, RTLD_LAZY);
 
     if (!pw_lib.lib) {
-        if (logFile) fprintf(logFile, "Failed to load libpipewire-0.3.so.0\n");
+        if (logFile) {
+            fprintf(logFile, "KVM Error: Failed to load %s (%s)\n", lib_name, dlerror());
+            if (!override_path) fprintf(logFile, "KVM Tip: Set MESHAGENT_PIPEWIRE_LIB to the full path of libpipewire-0.3.so.0 if it is in a non-standard location.\n");
+        }
         return 0;
     }
 

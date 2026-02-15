@@ -500,11 +500,25 @@ void* kvm_server_mainloop(void* parm)
 
 	char *pw_node_env = getenv("MESH_PIPEWIRE_NODE");
 	int pw_node_id = pw_node_env ? atoi(pw_node_env) : 0;
+	
 	if (pw_node_id > 0)
 	{
+		if (logFile) fprintf(logFile, "KVM: Selecting Wayland/PipeWire capture backend (Node ID: %d)\n", pw_node_id);
 		extern int pw_client_init();
 		extern int pw_client_start_streaming(uint32_t node_id);
-		if (pw_client_init()) pw_client_start_streaming(pw_node_id);
+		if (!pw_client_init() || !pw_client_start_streaming(pw_node_id)) {
+			if (logFile) fprintf(logFile, "KVM Critical: PipeWire initialization failed. Closing session.\n");
+			g_shutdown = 1;
+		}
+	}
+	else if (!isWayland)
+	{
+		if (logFile) fprintf(logFile, "KVM: Selecting X11/XShm capture backend\n");
+	}
+	else
+	{
+		if (logFile) fprintf(logFile, "KVM Critical: Running on Wayland but no PipeWire node provided. Capture unavailable.\n");
+		g_shutdown = 1;
 	}
 
 	while (!g_shutdown) 

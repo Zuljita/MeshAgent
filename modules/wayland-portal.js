@@ -16,6 +16,10 @@ limitations under the License.
 
 var promise = require('promise');
 
+/**
+ * WaylandPortal handles the handshake with xdg-desktop-portal or compositor-specific
+ * interfaces to obtain a PipeWire stream for KVM.
+ */
 function WaylandPortal(uid) {
     this.uid = uid;
     this.env = {};
@@ -63,57 +67,47 @@ function WaylandPortal(uid) {
         return (this.env['XDG_RUNTIME_DIR'] != null && this.env['DBUS_SESSION_BUS_ADDRESS'] != null);
     };
 
-    this.gnomeSilentHandshake = function() {
+    this.privilegedSilentHandshake = function(desktop) {
         var self = this;
         return new promise(function(resolve, reject) {
-            console.log('WaylandPortal: Attempting GNOME Mutter silent handshake...');
-            var child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
-            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
-            child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.RemoteDesktop --print-reply /org/gnome/Mutter/RemoteDesktop org.gnome.Mutter.RemoteDesktop.CreateSession\nexit\n');
-            child.waitExit();
-            var m = child.stdout.str.match(/object path "([^"]+)"/);
-            if (!m) { reject('GNOME RemoteDesktop unavailable'); return; }
-            var sessionPath = m[1];
+            if (desktop.indexOf('GNOME') != -1) {
+                console.log('KVM Security: Attempting privileged GNOME Mutter handshake (Unattended Mode)...');
+                var child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
+                child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+                child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.RemoteDesktop --print-reply /org/gnome/Mutter/RemoteDesktop org.gnome.Mutter.RemoteDesktop.CreateSession\nexit\n');
+                child.waitExit();
+                var m = child.stdout.str.match(/object path "([^"]+)"/);
+                if (!m) { reject('GNOME RemoteDesktop unavailable'); return; }
+                var sessionPath = m[1];
 
-            child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
-            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
-            child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply /org/gnome/Mutter/ScreenCast org.gnome.Mutter.ScreenCast.CreateSession\nexit\n');
-            child.waitExit();
-            m = child.stdout.str.match(/object path "([^"]+)"/);
-            if (!m) { reject('GNOME ScreenCast unavailable'); return; }
-            var scSessionPath = m[1];
+                child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
+                child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+                child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply /org/gnome/Mutter/ScreenCast org.gnome.Mutter.ScreenCast.CreateSession\nexit\n');
+                child.waitExit();
+                m = child.stdout.str.match(/object path "([^"]+)"/);
+                if (!m) { reject('GNOME ScreenCast unavailable'); return; }
+                var scSessionPath = m[1];
 
-            child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
-            child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.RecordMonitor string:0 dict:string:variant:remote-desktop-session-id,string:' + sessionPath.split('/').pop() + '\nexit\n');
-            child.waitExit();
+                child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
+                child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.RecordMonitor string:0 dict:string:variant:remote-desktop-session-id,string:' + sessionPath.split('/').pop() + '\nexit\n');
+                child.waitExit();
 
-            child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
-            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
-            child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.Start\nexit\n');
-            child.waitExit();
-            m = child.stdout.str.match(/uint32 (\d+)/);
-            if (m && parseInt(m[1]) > 0) { resolve({ nodeId: parseInt(m[1]), env: self.env }); } else { reject('Failed to get node'); }
-        });
-    };
-
-    this.kdeSilentHandshake = function() {
-        var self = this;
-        return new promise(function(resolve, reject) {
-            console.log('WaylandPortal: Attempting KDE Plasma silent handshake...');
-            // KDE KWin ScreenCast interface
-            var child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
-            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
-            // Method: streamOutput(uint32 outputIndex, uint32 cursorMode) -> returns pw_node_id
-            // cursorMode: 0=Hidden, 1=Embedded, 2=Metadata
-            child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.kde.KWin --print-reply /ScreenCast org.kde.kwin.ScreenCast.streamOutput uint32:0 uint32:1\nexit\n');
-            child.waitExit();
-            
-            var m = child.stdout.str.match(/uint32 (\d+)/);
-            if (m && parseInt(m[1]) > 0) {
-                console.log('WaylandPortal: KDE silent handshake successful, node ' + m[1]);
-                resolve({ nodeId: parseInt(m[1]), env: self.env });
+                child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
+                child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+                child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.Start\nexit\n');
+                child.waitExit();
+                m = child.stdout.str.match(/uint32 (\d+)/);
+                if (m && parseInt(m[1]) > 0) { resolve({ nodeId: parseInt(m[1]), env: self.env }); } else { reject('Failed to get node'); }
+            } else if (desktop.indexOf('KDE') != -1 || desktop.indexOf('PLASMA') != -1) {
+                console.log('KVM Security: Attempting privileged KDE KWin handshake (Unattended Mode)...');
+                var child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
+                child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+                child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.kde.KWin --print-reply /ScreenCast org.kde.kwin.ScreenCast.streamOutput uint32:0 uint32:1\nexit\n');
+                child.waitExit();
+                var m = child.stdout.str.match(/uint32 (\d+)/);
+                if (m && parseInt(m[1]) > 0) { resolve({ nodeId: parseInt(m[1]), env: self.env }); } else { reject('KDE ScreenCast unavailable'); }
             } else {
-                reject('KDE KWin ScreenCast interface not responsive');
+                reject('No privileged compositor API detected');
             }
         });
     };
@@ -122,23 +116,20 @@ function WaylandPortal(uid) {
         var self = this;
         return new promise(function(resolve, reject) {
             if (!self.findSessionVars()) {
-                reject('Could not identify session environment for UID ' + self.uid);
+                reject('KVM Error: Could not identify session environment for UID ' + self.uid);
                 return;
             }
 
             var desktop = self.env['XDG_CURRENT_DESKTOP'] ? self.env['XDG_CURRENT_DESKTOP'].toUpperCase() : '';
-            
-            if (desktop.indexOf('GNOME') != -1) {
-                self.gnomeSilentHandshake().then(resolve, function(err) {
-                    console.log('WaylandPortal: GNOME silent failed, falling back.');
-                    self.standardPortalHandshake(resolve, reject);
-                });
-            } else if (desktop.indexOf('KDE') != -1 || desktop.indexOf('PLASMA') != -1) {
-                self.kdeSilentHandshake().then(resolve, function(err) {
-                    console.log('WaylandPortal: KDE silent failed, falling back.');
+            var allowUnattended = (process.env['MESHAGENT_WAYLAND_UNATTENDED'] == '1');
+
+            if (allowUnattended) {
+                self.privilegedSilentHandshake(desktop).then(resolve, function(err) {
+                    console.log('KVM Info: Unattended handshake unavailable (' + err + '). Falling back to standard portal.');
                     self.standardPortalHandshake(resolve, reject);
                 });
             } else {
+                console.log('KVM Info: Unattended Wayland KVM is disabled (MESHAGENT_WAYLAND_UNATTENDED != 1). Using standard portal (User prompt required).');
                 self.standardPortalHandshake(resolve, reject);
             }
         });
@@ -146,6 +137,8 @@ function WaylandPortal(uid) {
 
     this.standardPortalHandshake = function(resolve, reject) {
         var self = this;
+        console.log('KVM Info: Requesting ScreenCast portal access. Please authorize the request on the remote desktop.');
+        
         var child = require('child_process').execFile('/bin/sh', ['sh'], { env: self.env });
         child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
         child.stdin.write(self.bins['dbus-send'] + ' --session --dest=org.freedesktop.DBus --print-reply /org/freedesktop/DBus org.freedesktop.DBus.Hello\nexit\n');
@@ -153,12 +146,12 @@ function WaylandPortal(uid) {
         var uniqueName = null;
         var lines = child.stdout.str.split('\n');
         for (var i in lines) { if (lines[i].indexOf('string "') != -1) { uniqueName = lines[i].split('"')[1].replace(/:/g, '').replace(/\./g, '_'); break; } }
-        if (!uniqueName) { reject('No unique name'); return; }
+        if (!uniqueName) { reject('KVM Error: Could not get D-Bus unique name'); return; }
 
         var token = Math.floor(Math.random() * 1000000).toString();
         var sessionHandle = '/org/freedesktop/portal/desktop/session/' + uniqueName + '/mesh' + token;
         var monitor = require('child_process').execFile(self.bins['dbus-monitor'], ["--session", "type='signal',interface='org.freedesktop.portal.Request',member='Response'"], { env: self.env });
-        var timeout = setTimeout(function() { monitor.kill(); reject('Portal handshake timed out'); }, 60000);
+        var timeout = setTimeout(function() { monitor.kill(); reject('KVM Error: Portal handshake timed out (User might have denied the prompt)'); }, 60000);
 
         monitor.stdout.on('data', function(chunk) {
             var s = chunk.toString();
