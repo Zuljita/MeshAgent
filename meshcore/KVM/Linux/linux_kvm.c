@@ -37,6 +37,7 @@ limitations under the License.
 
 #include "linux_events.h"
 #include "linux_compression.h"
+#include "linux_pipewire.h"
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -198,139 +199,370 @@ int kvm_keyboard_map_unicode_key(Display *display, uint16_t unicode, int *alread
 	if (alreadyExists != NULL) { *alreadyExists = 0; }
 
 	// Convert the unicode character to something xorg will understand
-	if (sprintf_s(unicodestring, sizeof(unicodestring), "U%04X", unicode) < 0) { return(0); }
+	if (sprintf_s(unicodestring, sizeof(unicodestring), "U%04X", unicode) < 0) { return(-1); }	
+	KeySym sym = x11_exports->XStringToKeysym(unicodestring);
+	//ILIBLOGMESSAGEX("UNICODE SYM: %X", sym);
 
-	x11_exports->XDisplayKeycodes(display, &keycode_low, &keycode_high);
+	// Get the keycode range that is supported on this platform
+	x11_exports->XDisplayKeycodes(display, &keycode_low, &keycode_high);						
 	keysyms = x11_exports->XGetKeyboardMapping(display, keycode_low, keycode_high - keycode_low, &keysyms_per_keycode);
 
-	KeySym sym = x11_exports->XStringToKeysym(unicodestring);
-
-	for (i = keycode_low; i <= keycode_high; i++)
+	if (alreadyExists != NULL)
 	{
-		keycodeIndex = (i - keycode_low) * keysyms_per_keycode;
-		if (keysyms[keycodeIndex] == sym) { if (alreadyExists != NULL) { *alreadyExists = 1; } empty_keycode = i; break; }
-		if (empty_keycode == 0)
+		int foundCode = x11_exports->XKeysymToKeycode(display, sym);
+		if (foundCode != 0)
 		{
-			for (j = 0; j < keysyms_per_keycode; j++)
+			// Check to see if this mapping is the primary mapping
+			keycodeIndex = (foundCode - keycode_low) * keysyms_per_keycode;
+			if (keysyms[keycodeIndex] == sym && SHIFT_STATE == 0)
 			{
-				if (keysyms[keycodeIndex + j] != 0) { break; }
+				// We have a match!
+				//ILIBLOGMESSAGEX("   Already mapped at: %d", foundCode);
+				empty_keycode = foundCode;
+				*alreadyExists = 1;
 			}
-			if (j == keysyms_per_keycode) { empty_keycode = i; }
+			else
+			{
+				// No match!
+				//ILIBLOGMESSAGEX("   Already mapped at: %d, but is not PRIMARY", foundCode);
+				//ILIBLOGMESSAGEX("   keycode_low: %d , keycode_high: %d , per: %d", keycode_low, keycode_high, keysyms_per_keycode);
+			}
 		}
+		return(empty_keycode);
 	}
 
-	x11_exports->XFree(keysyms);
 
-	if (empty_keycode > 0)
+	if (empty_keycode == 0)
 	{
+		// Find an unmapped key
+		for (i = keycode_low; i <= keycode_high; ++i)
+		{
+			int empty = 1;
+			for (j = 0; j < keysyms_per_keycode; ++j)
+			{
+				keycodeIndex = (i - keycode_low) * keysyms_per_keycode + j;
+				if (keysyms[keycodeIndex] != 0) 
+				{
+					empty = 0; 
+					break;
+				}
+			}
+			if (empty) 
+			{
+				empty_keycode = i; 
+				break; 
+			} // Found it!
+		}
+
+
+		// Map the unicode character to one of the unused keys above
+		//ILIBLOGMESSAGEX("   MAPPING SYM: %x on: %d", sym, empty_keycode);
+
 		KeySym keysym_list[] = { sym, sym };
 		x11_exports->XChangeKeyboardMapping(display, empty_keycode, 2, keysym_list, 1);
 		x11_exports->XSync(display, 0);
+
 	}
 
+	x11_exports->XFree(keysyms);
 	return(empty_keycode);
 }
 
-void kvm_server_sighandler(int sig, siginfo_t *siginfo, void *context)
+void kvm_send_error(char *msg)
 {
-	g_shutdown = 1;
+	int msgLen = strnlen_s(msg, 255);
+	char buffer[512];
+
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_ERROR);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)(msgLen + 4));	// Write the size
+	memcpy_s(buffer + 4, msgLen, msg, msgLen);
+	ignore_result(write(slave2master[1], buffer, msgLen + 2));
 }
 
+KVM_MouseCursors kvm_fetch_currentCursor(Display *cursordisplay)
+{
+	// Name was NULL, so as a last ditch effort, lets try to look at the XFixesCursorImage
+	char *cursor_image = (char*)xfixes_exports->XFixesGetCursorImage(cursordisplay);
+	KVM_MouseCursors ret = KVM_MouseCursor_HELP;
+
+	unsigned short w = ((unsigned short*)(cursor_image + 4))[0];
+	unsigned short h = ((unsigned short*)(cursor_image + 6))[0];
+	char *pixels = cursor_image + (sizeof(void*) == 8 ? 24 : 16);
+	char alpha[65535];
+	int i;
+
+	if (((size_t)(w*h) <= sizeof(alpha)) && ((size_t)(w*h) > 6))
+	{
+		for (i = 0; i < (w*h); ++i)
+		{
+			alpha[i] = pixels[(sizeof(void*)==8?(3 + (i * 8)):(3 + (i * 4)))];
+		}
+		switch (crc32c(0, (unsigned char*)alpha+6, (uint32_t)((w*h)-6)))
+		{
+			case 2788757291:			// Ubuntu 20
+			case 1722092522:			// Ubuntu 9/10 (Top)
+			case 2893151230:			// Ubuntu 9/10 (Bottom)
+			case 3911022957:			// Ubuntu/Peppermint (Top)
+			case 315617398:				// Ubuntu/Peppermint (Bottom)
+			case 313635327:				// FreeBSD
+			case 399455764:				// openSUSE
+			case 3867633865:			// PuppyLinux (Top)
+			case 2405141328:			// PuppyLinux (Bottom)
+			case 2017738775:			// Raspian/CentOS (Top)
+			case 1820008802:			// Raspian/CentOS (Bottom)
+				ret = KVM_MouseCursor_SIZENS;
+				break;
+
+			case 2098355412:			// Ubuntu 20 (Left)
+			case 1870927140:			// Ubuntu 20 (Right)
+			case 3756583870:			// Ubuntu 9/10 (Left)
+			case 2797106708:			// Ubuntu 9/10 (Right)
+			case 1206496159:			// Ubuntu (Left)
+			case 3947249005:			// Ubuntu (Right)
+			case 2065486748:			// FreeBSD
+			case 3817177836:			// openSUSE
+			case 2760825997:			// PuppyLinux (Left)
+			case 222646089:				// PuppyLinux (Right)
+			case 1924105758:			// Raspian (Left)
+			case 18444308:				// Raspian (Right)
+				ret = KVM_MouseCursor_SIZEWE;
+				break;
+
+			case 1022545981:			// Ubuntu 20 (Bottom Left)
+			case 587249781:				// Ubuntu 20 (Upper Right)
+			case 465233379:				// Ubuntu 9/10 (Bottom Left)
+			case 1129233427:			// Ubuntu 9/10  (Upper Right)
+			case 305612954:				// Ubuntu (Bottom Left)
+			case 1245488815:			// Ubuntu (Upper Right)
+			case 169817074:				// FreeBSD + PuppyLinux (Bottom Left)
+			case 482480649:				// FreeBSD + PuppyLinux (Upper Right)
+			case 1405624986:			// openSUSE
+			case 2989878302:			// Raspian (Bottom Left)
+			case 21344493:				// Raspian (Upper Right)
+				ret = KVM_MouseCursor_SIZENESW;
+				break;
+
+			
+			case 1016474413:			// Ubuntu 20 (Upper Left)
+			case 2912730571:			// Ubuntu 20 (Bottom Right)
+			case 1292166613:			// Ubuntu 9/10 (Upper Left)
+			case 4017655526:			// Ubuntu 9/10 (Bottom Right)
+			case 799529566:				// Ubuntu (Upper Left)
+			case 4056118275:			// Ubuntu (Bottom Right)
+			case 2757619196:			// FreeBSD + PuppyLinux (Bottom Right)
+			case 3302778157:			// FreeBSD + PuppyLinux (Upper Left)
+			case 924333740:				// openSUSE
+			case 2843753620:			// Raspian (Upper Left)
+			case 4110212903:			// Raspian (Bottom Right)
+				ret = KVM_MouseCursor_SIZENWSE;
+				break;
+			
+			case 177740762:				// Deepin 20
+			case 3606431443:			// Ubuntu 20
+			case 3694153785:			// Ubuntu 9/10
+			case 2280086639:			// Ubuntu
+			case 920009133:				// FreeBSD + PuppyLinux
+			case 2321998854:			// openSUSE
+			case 926331252:				// Raspian
+				ret = KVM_MouseCursor_SIZEALL;
+				break;
+
+			case 539866054:				// Deepin 20 (Normal)
+			case 1802968862:			// Deepin 20 (Large)
+			case 2550770000:			// Ubuntu 20
+			case 3097204904:			// Ubuntu 9/10
+			case 3546300886:			// Ubuntu
+			case 1038978227:			// FreeBSD + PuppyLinux + openSUSE
+			case 4237429080:			// Raspian
+				ret = KVM_MouseCursor_ARROW;
+				break;
+
+			case 4197067144:			// Ubuntu 20
+			case 2170379861:			// Ubuntu 9/10
+			case 1176251007:			// Ubuntu
+			case 3320936845:			// FreeBSD
+			case 795881928:				// PuppyLinux
+			case 134935791:				// Raspian
+				ret = KVM_MouseCursor_IBEAM;
+				break;
+
+			case 3805997719:			// Deepin 20
+			case 1393241229:			// Ubuntu 20
+			case 990896914:				// Ubuntu 9/10
+			case 3673902152:			// Ubuntu
+			case 27109234:				// Raspian
+			case (uint32_t)-1421461853:	// PuppyLinux
+				ret = KVM_MouseCursor_HAND;
+				break;
+
+			case 3503643429:			// Deepin 20
+			case 620546299:				// Ubuntu 20
+			case 3463742778:			// Ubuntu
+				ret = KVM_MouseCursor_WAIT;
+				break;
+			default:
+				break;
+		}
+	}
+		
+	x11_exports->XFree(cursor_image);
+	return(ret);
+}
 void kvm_send_resolution()
 {
-	char buffer[10];
-	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_SCREENSize);	// Write the type
-	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)8);					// Write the size
-	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)SCREEN_WIDTH);			// Width
-	((unsigned short*)buffer)[3] = (unsigned short)htons((unsigned short)SCREEN_HEIGHT);		// Height
-	ignore_result(write(slave2master[1], buffer, 8));
+	char buffer[8];
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_SCREEN);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)8);				// Write the size
+	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)SCREEN_WIDTH);		// X position
+	((unsigned short*)buffer)[3] = (unsigned short)htons((unsigned short)SCREEN_HEIGHT);	// Y position
+
+	ignore_result(write(slave2master[1], buffer, sizeof(buffer)));
+}
+
+void kvm_send_display()
+{
+	char buffer[5];
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_SET_DISPLAY);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)5);					// Write the size
+	buffer[4] = CURRENT_DISPLAY_ID;																// Display number
+
+	ignore_result(write(slave2master[1], buffer, sizeof(buffer)));
+}
+
+#define BUFSIZE 65535
+
+int kvm_server_inputdata(char* block, int blocklen);
+
+int lockfileCheckFn(const struct dirent *ent) {
+	if (ent == NULL) {
+		return 0;
+	}
+
+	if (!strncmp(ent->d_name, ".X", 2) && strcmp(ent->d_name, ".X11-unix") && strcmp(ent->d_name, ".XIM-unix")) {
+		return 1;
+	}
+
+	return 0;
+}
+
+void getAvailableDisplays(unsigned short **array, int *len) 
+{
+	int i;
+	*len = x11_exports->XScreenCount(eventdisplay);
+	if ((*array = (unsigned short *)malloc((*len) * sizeof(unsigned short))) == NULL) ILIBCRITICALEXIT(254);
+	for (i = 0; i < (*len); ++i)
+	{
+		(*array)[i] = (unsigned short)i;
+	}
 }
 
 void kvm_send_display_list()
 {
-	char buffer[1024];
-	int screen_count = 1;
+	unsigned short *displays = NULL;
+	int len = 0;
+	char* buffer;
+	int totalSize = 0;
 	int i;
 
-	if (x11_exports != NULL && eventdisplay != NULL) { screen_count = x11_exports->XScreenCount(eventdisplay); }
+	getAvailableDisplays(&displays, &len);
+	totalSize = 2 /*Type*/ + 2 /*length of packet*/ + 2 /*length of data*/ + (len * 2) /*Data*/ + 2 /* Current display */;
+	buffer = (char*)ILibMemory_SmartAllocate(totalSize);
 
-	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_DISPLAYS);		// Write the type
-	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)(4 + (screen_count * 2)));	// Write the size
-	buffer[4] = (unsigned char)screen_count;													// Count
-	buffer[5] = (unsigned char)CURRENT_DISPLAY_ID;												// Current Display
-	for (i = 0; i < screen_count; ++i) { ((unsigned short*)buffer)[3 + i] = (unsigned short)htons((unsigned short)i); }
-	ignore_result(write(slave2master[1], buffer, 4 + (screen_count * 2)));
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_GET_DISPLAYS);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)totalSize);			// Write the size
+	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)len);					// Length
+	for (i = 0; i < len; i++) 
+	{
+		((unsigned short*)buffer)[i + 3] = (unsigned short)htons(displays[i]);
+	}
+	((unsigned short*)buffer)[i + 3] = (unsigned short)htons((unsigned short)CURRENT_DISPLAY_ID);	// Current display
+
+	ignore_result(write(slave2master[1], buffer, ILibMemory_Size(buffer)));
+}
+
+char Location_X11LIB[NAME_MAX];
+char Location_X11TST[NAME_MAX];
+char Location_X11EXT[NAME_MAX];
+char Location_X11FIXES[NAME_MAX];
+char Location_X11KB[NAME_MAX];
+void kvm_set_x11_locations(char *libx11, char *libx11tst, char *libx11ext, char *libxfixes, char *libx11kb)
+{
+	if (libx11 != NULL) { strcpy_s(Location_X11LIB, sizeof(Location_X11LIB), libx11); } else { strcpy_s(Location_X11LIB, sizeof(Location_X11LIB), "libX11.so"); }
+	if (libx11tst != NULL) { strcpy_s(Location_X11TST, sizeof(Location_X11TST), libx11tst); } else { strcpy_s(Location_X11TST, sizeof(Location_X11TST), "libXtst.so"); }
+	if (libx11ext != NULL) { strcpy_s(Location_X11EXT, sizeof(Location_X11EXT), libx11ext); } else { strcpy_s(Location_X11EXT, sizeof(Location_X11EXT), "libXext.so"); }		
+	if (libxfixes != NULL) { strcpy_s(Location_X11FIXES, sizeof(Location_X11FIXES), libxfixes); } else { strcpy_s(Location_X11FIXES, sizeof(Location_X11FIXES), "libXfixes.so"); }
+	if (libx11kb != NULL) { strcpy_s(Location_X11KB, sizeof(Location_X11KB), libx11kb); } else { strcpy_s(Location_X11KB, sizeof(Location_X11KB), "libxkbfile.so"); }
 }
 
 int kvm_init(int displayNo)
 {
-	int opcode, event_base, error_base, major, minor;
-	int first_event, first_error;
+	if (logFile) { fprintf(logFile, "kvm_init(%d) called\n", displayNo); fflush(logFile); }
+	int old_height_count = TILE_HEIGHT_COUNT;
+	int dummy1, dummy2, dummy3;
 
-	if (x11_exports == NULL)
-	{
-		if ((x11_exports = (x11_struct*)malloc(sizeof(x11_struct))) == NULL) ILIBCRITICALEXIT(254);
-		memset(x11_exports, 0, sizeof(x11_struct));
-		x11_exports->x11_lib = dlopen("libX11.so.6", RTLD_LAZY);
-		if (x11_exports->x11_lib == NULL) { free(x11_exports); x11_exports = NULL; return(-1); }
-
-		((void**)x11_exports)[1] = (void*)dlsym(x11_exports->x11_lib, "XOpenDisplay");
-		((void**)x11_exports)[2] = (void*)dlsym(x11_exports->x11_lib, "XCloseDisplay");
-		((void**)x11_exports)[3] = (void*)dlsym(x11_exports->x11_lib, "XFlush");
-		((void**)x11_exports)[4] = (void*)dlsym(x11_exports->x11_lib, "XKeysymToKeycode");
-		((void**)x11_exports)[5] = (void*)dlsym(x11_exports->x11_lib, "XQueryExtension");
-		((void**)x11_exports)[6] = (void*)dlsym(x11_exports->x11_lib, "XConnectionNumber");
-		((void**)x11_exports)[7] = (void*)dlsym(x11_exports->x11_lib, "XGetAtomName");
-		((void**)x11_exports)[8] = (void*)dlsym(x11_exports->x11_lib, "XNextEvent");
-		((void**)x11_exports)[9] = (void*)dlsym(x11_exports->x11_lib, "XPending");
-		((void**)x11_exports)[10] = (void*)dlsym(x11_exports->x11_lib, "XRootWindow");
-		((void**)x11_exports)[11] = (void*)dlsym(x11_exports->x11_lib, "XSync");
-		((void**)x11_exports)[12] = (void*)dlsym(x11_exports->x11_lib, "XFree");
-		((void**)x11_exports)[13] = (void*)dlsym(x11_exports->x11_lib, "XSelectInput");
-		((void**)x11_exports)[14] = (void*)dlsym(x11_exports->x11_lib, "XGetWindowAttributes");
-		((void**)x11_exports)[15] = (void*)dlsym(x11_exports->x11_lib, "XChangeWindowAttributes");
-		((void**)x11_exports)[16] = (void*)dlsym(x11_exports->x11_lib, "XQueryPointer");
-		((void**)x11_exports)[17] = (void*)dlsym(x11_exports->x11_lib, "XDisplayKeycodes");
-		((void**)x11_exports)[18] = (void*)dlsym(x11_exports->x11_lib, "XGetKeyboardMapping");
-		((void**)x11_exports)[19] = (void*)dlsym(x11_exports->x11_lib, "XStringToKeysym");
-		((void**)x11_exports)[20] = (void*)dlsym(x11_exports->x11_lib, "XChangeKeyboardMapping");
-		((void**)x11_exports)[21] = (void*)dlsym(x11_exports->x11_lib, "XScreenCount");
-	}
-
-	if (x11tst_exports == NULL)
-	{
-		if ((x11tst_exports = (x11tst_struct*)malloc(sizeof(x11tst_struct))) == NULL) ILIBCRITICALEXIT(254);
-		memset(x11tst_exports, 0, sizeof(x11tst_struct));
-		x11tst_exports->x11tst_lib = dlopen("libXtst.so.6", RTLD_LAZY);
-		if (x11tst_exports->x11tst_lib == NULL) { free(x11tst_exports); x11tst_exports = NULL; return(-1); }
-
-		((void**)x11tst_exports)[1] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeMotionEvent");
-		((void**)x11tst_exports)[2] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeButtonEvent");
-		((void**)x11tst_exports)[3] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeKeyEvent");
-		((void**)x11tst_exports)[4] = (void*)dlsym(x11tst_exports->x11tst_lib, "XFlush");
-		((void**)x11tst_exports)[5] = (void*)dlsym(x11tst_exports->x11tst_lib, "XKeysymToKeycode");
-	}
+	if (clock_gettime(CLOCK_MONOTONIC, &inputtime) != 0) { memset(&inputtime, 0, sizeof(inputtime)); }
 
 	if (x11ext_exports == NULL)
 	{
-		if ((x11ext_exports = (x11ext_struct*)malloc(sizeof(x11ext_struct))) == NULL) ILIBCRITICALEXIT(254);
-		memset(x11ext_exports, 0, sizeof(x11ext_struct));
-		x11ext_exports->xext_lib = dlopen("libXext.so.6", RTLD_LAZY);
-		if (x11ext_exports->xext_lib == NULL) { free(x11ext_exports); x11ext_exports = NULL; return(-1); }
-
-		((void**)x11ext_exports)[1] = (void*)dlsym(x11ext_exports->xext_lib, "XShmDetach");
-		((void**)x11ext_exports)[2] = (void*)dlsym(x11ext_exports->xext_lib, "XShmGetImage");
-		((void**)x11ext_exports)[3] = (void*)dlsym(x11ext_exports->xext_lib, "XShmAttach");
-		((void**)x11ext_exports)[4] = (void*)dlsym(x11ext_exports->xext_lib, "XShmCreateImage");
+		x11ext_exports = ILibMemory_SmartAllocate(sizeof(x11ext_struct));
+		x11ext_exports->xext_lib = dlopen(Location_X11EXT, RTLD_NOW);
+		if (x11ext_exports->xext_lib)
+		{
+			((void**)x11ext_exports)[1] = (void*)dlsym(x11ext_exports->xext_lib, "XShmDetach");
+			((void**)x11ext_exports)[2] = (void*)dlsym(x11ext_exports->xext_lib, "XShmGetImage");
+			((void**)x11ext_exports)[3] = (void*)dlsym(x11ext_exports->xext_lib, "XShmAttach");
+			((void**)x11ext_exports)[4] = (void*)dlsym(x11ext_exports->xext_lib, "XShmCreateImage");
+		}
 	}
+	if (x11tst_exports == NULL)
+	{
+		x11tst_exports = ILibMemory_SmartAllocate(sizeof(x11tst_struct));
+		x11tst_exports->x11tst_lib = dlopen(Location_X11TST, RTLD_NOW);
+		if (x11tst_exports->x11tst_lib)
+		{
+			((void**)x11tst_exports)[1] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeMotionEvent");
+			((void**)x11tst_exports)[2] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeButtonEvent");
+			((void**)x11tst_exports)[3] = (void*)dlsym(x11tst_exports->x11tst_lib, "XTestFakeKeyEvent");
+		}
+	}
+	if (x11_exports == NULL)
+	{
+		x11_exports = ILibMemory_SmartAllocate(sizeof(x11_struct));
+		x11_exports->x11_lib = dlopen(Location_X11LIB, RTLD_NOW);
+		if (x11_exports->x11_lib)
+		{
+			((void**)x11_exports)[1] = (void*)dlsym(x11_exports->x11_lib, "XOpenDisplay");
+			((void**)x11_exports)[2] = (void*)dlsym(x11_exports->x11_lib, "XCloseDisplay");
+			((void**)x11_exports)[3] = (void*)dlsym(x11_exports->x11_lib, "XFlush");
+			((void**)x11_exports)[4] = (void*)dlsym(x11_exports->x11_lib, "XKeysymToKeycode");
+			((void**)x11_exports)[5] = (void*)dlsym(x11_exports->x11_lib, "XQueryExtension");
 
+			((void**)x11_exports)[6] = (void*)dlsym(x11_exports->x11_lib, "XConnectionNumber");
+			((void**)x11_exports)[7] = (void*)dlsym(x11_exports->x11_lib, "XGetAtomName");
+			((void**)x11_exports)[8] = (void*)dlsym(x11_exports->x11_lib, "XNextEvent");
+			((void**)x11_exports)[9] = (void*)dlsym(x11_exports->x11_lib, "XPending");
+			((void**)x11_exports)[10] = (void*)dlsym(x11_exports->x11_lib, "XRootWindow");
+			((void**)x11_exports)[11] = (void*)dlsym(x11_exports->x11_lib, "XSync");
+			((void**)x11_exports)[12] = (void*)dlsym(x11_exports->x11_lib, "XFree");
+			((void**)x11_exports)[13] = (void*)dlsym(x11_exports->x11_lib, "XSelectInput");
+			((void**)x11_exports)[14] = (void*)dlsym(x11_exports->x11_lib, "XGetWindowAttributes");
+			((void**)x11_exports)[15] = (void*)dlsym(x11_exports->x11_lib, "XChangeWindowAttributes");
+			((void**)x11_exports)[16] = (void*)dlsym(x11_exports->x11_lib, "XQueryPointer");
+			((void**)x11_exports)[17] = (void*)dlsym(x11_exports->x11_lib, "XDisplayKeycodes");
+			((void**)x11_exports)[18] = (void*)dlsym(x11_exports->x11_lib, "XGetKeyboardMapping");
+			((void**)x11_exports)[19] = (void*)dlsym(x11_exports->x11_lib, "XStringToKeysym");
+			((void**)x11_exports)[20] = (void*)dlsym(x11_exports->x11_lib, "XChangeKeyboardMapping");
+			((void**)x11_exports)[21] = (void*)dlsym(x11_exports->x11_lib, "XScreenCount");
+
+			((void**)x11tst_exports)[4] = (void*)x11_exports->XFlush;
+			((void**)x11tst_exports)[5] = (void*)x11_exports->XKeysymToKeycode;
+		}
+	}
 	if (xfixes_exports == NULL)
 	{
-		if ((xfixes_exports = (xfixes_struct*)malloc(sizeof(xfixes_struct))) == NULL) ILIBCRITICALEXIT(254);
-		memset(xfixes_exports, 0, sizeof(xfixes_struct));
-		xfixes_exports->xfixes_lib = dlopen("libXfixes.so.3", RTLD_LAZY);
-		if (xfixes_exports->xfixes_lib == NULL) { free(xfixes_exports); xfixes_exports = NULL; }
-		else
+		xfixes_exports = ILibMemory_SmartAllocate(sizeof(xfixes_struct));
+		xfixes_exports->xfixes_lib = dlopen(Location_X11FIXES, RTLD_NOW);
+		if (xfixes_exports->xfixes_lib)
 		{
 			((void**)xfixes_exports)[1] = (void*)dlsym(xfixes_exports->xfixes_lib, "XFixesSelectCursorInput");
 			((void**)xfixes_exports)[2] = (void*)dlsym(xfixes_exports->xfixes_lib, "XFixesQueryExtension");
@@ -338,14 +570,11 @@ int kvm_init(int displayNo)
 			((void**)xfixes_exports)[4] = (void*)dlsym(xfixes_exports->xfixes_lib, "XFixesGetCursorImageAndName");
 		}
 	}
-
 	if (xkb_exports == NULL)
 	{
-		if ((xkb_exports = (xkb_struct*)malloc(sizeof(xkb_struct))) == NULL) ILIBCRITICALEXIT(254);
-		memset(xkb_exports, 0, sizeof(xkb_struct));
-		xkb_exports->xkb_lib = dlopen("libX11.so.6", RTLD_LAZY);
-		if (xkb_exports->xkb_lib == NULL) { free(xkb_exports); xkb_exports = NULL; }
-		else
+		xkb_exports = ILibMemory_SmartAllocate(sizeof(xkb_struct));
+		xkb_exports->xkb_lib = dlopen(Location_X11KB, RTLD_NOW);
+		if (xkb_exports->xkb_lib)
 		{
 			((void**)xkb_exports)[1] = (void*)dlsym(xkb_exports->xkb_lib, "XkbGetState");
 			((void**)xkb_exports)[2] = (void*)dlsym(xkb_exports->xkb_lib, "XkbLockModifiers");
@@ -354,70 +583,372 @@ int kvm_init(int displayNo)
 		}
 	}
 
-	sprintf_s(CURRENT_XDISPLAY, sizeof(CURRENT_XDISPLAY), ":%d", (int)displayNo);
-	CURRENT_DISPLAY_ID = displayNo;
-	eventdisplay = x11_exports->XOpenDisplay(CURRENT_XDISPLAY);
 
-	if (eventdisplay == NULL) {
-		char tmpBuff[4096];
+	sprintf_s(CURRENT_XDISPLAY, sizeof(CURRENT_XDISPLAY), ":%d", (int)displayNo);
+
+	eventdisplay = x11_exports->XOpenDisplay(CURRENT_XDISPLAY);
+	if (logFile) { fprintf(logFile, "XAUTHORITY is %s\n", getenv("XAUTHORITY")); fflush(logFile); }
+	if (logFile) { fprintf(logFile, "DisplayString is %s\n", CURRENT_XDISPLAY); fflush(logFile); }
+
+	if (eventdisplay == NULL)
+	{
+		char tmpBuff[1024];
 		sprintf_s(tmpBuff, sizeof(tmpBuff), "XOpenDisplay(%s) failed, using XAUTHORITY: %s", CURRENT_XDISPLAY, getenv("XAUTHORITY"));
 		if (logFile) { fprintf(logFile, "XOpenDisplay(%s) failed, using XAUTHORITY: %s\n", CURRENT_XDISPLAY, getenv("XAUTHORITY")); fflush(logFile); }
+		kvm_send_error(tmpBuff);
+		return(-1);
+	}
+
+	g_enableEvents = x11_exports->XQueryExtension(eventdisplay, "XTEST", &dummy1, &dummy2, &dummy3)? 1 : 0;
+	if (!g_enableEvents) { printf("FATAL::::Fake motion is not supported.\n\n\n"); }
+
+	CURRENT_DISPLAY_ID = SCREEN_NUM = DefaultScreen(eventdisplay);
+	SCREEN_HEIGHT = DisplayHeight(eventdisplay, SCREEN_NUM);
+	SCREEN_WIDTH = DisplayWidth(eventdisplay, SCREEN_NUM);
+	SCREEN_DEPTH = DefaultDepth(eventdisplay, SCREEN_NUM);
+
+	if (SCREEN_DEPTH < 15) {
+		// fprintf(stderr, "kvm_init: We do not support display depth < 15.");
 		return -1;
 	}
 
-	SCREEN_NUM = DefaultScreen(eventdisplay);
-	SCREEN_WIDTH = DisplayWidth(eventdisplay, SCREEN_NUM);
-	SCREEN_HEIGHT = DisplayHeight(eventdisplay, SCREEN_NUM);
-	SCREEN_DEPTH = DefaultDepth(eventdisplay, SCREEN_NUM);
+	// Some magic numbers.
+	TILE_WIDTH = 32;
+	TILE_HEIGHT = 32;
+	COMPRESSION_RATIO = 50;
+	FRAME_RATE_TIMER = 100;
 
-	if (logFile) { fprintf(logFile, "SLAVE/KVM Initialized: %d x %d x %d bpp\n", SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_DEPTH); fflush(logFile); }
-
-	TILE_WIDTH = 128;
-	TILE_HEIGHT = 128;
 	TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
 	TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
+	if (SCREEN_WIDTH % TILE_WIDTH) { TILE_WIDTH_COUNT++; }
+	if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
 
-	reset_tile_info(0);
+	kvm_send_resolution();
+	kvm_send_display();
+	reset_tile_info(old_height_count);
 
-	if (!x11_exports->XQueryExtension(eventdisplay, "MIT-SHM", &opcode, &event_base, &error_base)) return -1;
-	if (!x11ext_exports->XShmQueryExtension(eventdisplay)) return -1;
+	if (xkb_exports != NULL)
+	{
+		char buffer[5];
+		int kberror_base = 0, major = 0, minor = 0, opcode = 0, kbevent_base = 0, kb_status = 0;
 
-	x11_exports->XSync(eventdisplay, 0);
+		XkbStateRec ptr;
+		kb_status = xkb_exports->XkbQueryExtension(eventdisplay, &opcode, &kbevent_base, &kberror_base, &major, &minor);
+		if (logFile) { fprintf(logFile, "XkbQueryExtension(): %d\n", kb_status); fflush(logFile); }
+		xkb_exports->XkbGetState(eventdisplay, XkbUseCoreKbd, &ptr);
+		((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_KEYSTATE);		// Write the type
+		((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)5);					// Write the size
+		buffer[4] = (((ptr.mods & 16) == 16) | (((ptr.mods & 32) == 32) << 1) | (((ptr.mods & 2) == 2) << 2));
+
+		ignore_result(write(slave2master[1], buffer, sizeof(buffer)));
+		if (logFile) { fprintf(logFile, "Keyboard Initial State: NUM[%d], SCROLL[%d], CAPS[%d]\n", (ptr.mods & 16) == 16, (ptr.mods & 32) == 32, (ptr.mods & 2) == 2); fflush(logFile); }
+	}
+
 	return 0;
 }
 
-int kvm_fetch_currentCursor(Display *display)
+void CheckDesktopSwitch(int checkres)
 {
-	int cursor = curcursor;
-	if (xfixes_exports != NULL)
+	if (change_display) 
 	{
-		XFixesCursorImage *ci = (XFixesCursorImage*)xfixes_exports->XFixesGetCursorImage(display);
-		if (ci != NULL)
-		{
-			if (ci->name != NULL)
-			{
-				if (strcmp(ci->name, "bottom_left_corner") == 0 || strcmp(ci->name, "sw-resize") == 0) { cursor = KVM_MouseCursor_SIZENESW; }
-				if (strcmp(ci->name, "bottom_right_corner") == 0 || strcmp(ci->name, "se-resize") == 0) { cursor = KVM_MouseCursor_SIZENWSE; }
-				if (strcmp(ci->name, "bottom_side") == 0) { cursor = KVM_MouseCursor_SIZENS; }
-				if (strcmp(ci->name, "fleur") == 0) { cursor = KVM_MouseCursor_SIZEALL; }
-				if (strcmp(ci->name, "hand1") == 0 || strcmp(ci->name, "pointer") == 0) { cursor = KVM_MouseCursor_HAND; }
-				if (strcmp(ci->name, "hand2") == 0) { cursor = KVM_MouseCursor_HAND; }
-				if (strcmp(ci->name, "left_ptr") == 0) { cursor = KVM_MouseCursor_ARROW; }
-				if (strcmp(ci->name, "left_side") == 0 || strcmp(ci->name, "w-resize") == 0 || strcmp(ci->name, "e-resize") == 0) { cursor = KVM_MouseCursor_SIZEWE; }
-				if (strcmp(ci->name, "right_side") == 0) { cursor = KVM_MouseCursor_SIZEWE; }
-				if (strcmp(ci->name, "top_left_corner") == 0 || strcmp(ci->name, "nw-resize") == 0) { cursor = KVM_MouseCursor_SIZENWSE; }
-				if (strcmp(ci->name, "top_right_corner") == 0 || strcmp(ci->name, "ne-resize") == 0) { cursor = KVM_MouseCursor_SIZENESW; }
-				if (strcmp(ci->name, "top_side") == 0) { cursor = KVM_MouseCursor_SIZENS; }
-				if (strcmp(ci->name, "watch") == 0) { cursor = KVM_MouseCursor_WAIT; }
-				if (strcmp(ci->name, "top_side") == 0 || strcmp(ci->name, "n-resize") == 0 || strcmp(ci->name, "s-resize") == 0) { cursor = KVM_MouseCursor_SIZENS; }
-				if (strcmp(ci->name, "xterm") == 0 || strcmp(ci->name, "ibeam") == 0 || strcmp(ci->name, "text") == 0) { cursor = KVM_MouseCursor_IBEAM; }
-			}
-			x11_exports->XFree(ci);
-		}
+		if (logFile) { fprintf(logFile, "kvm_init(%d) checkDesktopSwitch\n", CURRENT_DISPLAY_ID);  fflush(logFile); }
+		int old_height_count = TILE_HEIGHT_COUNT;
+		change_display = 0;
+		
+		SCREEN_NUM = CURRENT_DISPLAY_ID;
+		SCREEN_HEIGHT = DisplayHeight(eventdisplay, CURRENT_DISPLAY_ID);
+		SCREEN_WIDTH = DisplayWidth(eventdisplay, CURRENT_DISPLAY_ID);
+		SCREEN_DEPTH = DefaultDepth(eventdisplay, CURRENT_DISPLAY_ID);
+
+		TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
+		TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
+		if (SCREEN_WIDTH % TILE_WIDTH) { TILE_WIDTH_COUNT++; }
+		if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+
+		kvm_send_resolution();
+		kvm_send_display();
+
+		reset_tile_info(old_height_count);
+		return;
 	}
-	return(cursor);
 }
 
+int kvm_server_inputdata(char* block, int blocklen)
+{
+	unsigned short type, size;
+	CheckDesktopSwitch(0);
+
+	// Decode the block header
+	if (blocklen < 4) return 0;
+	type = ntohs(((unsigned short*)(block))[0]);
+	size = ntohs(((unsigned short*)(block))[1]);
+	if (size > blocklen) return 0;
+
+	switch (type)
+	{
+	case MNG_KVM_KEY_UNICODE: // Unicode Key
+		if (size != 7) break;
+		if (g_enableEvents && block[4] == 0)
+		{
+			KeyActionUnicode(((((unsigned char)block[5]) << 8) + ((unsigned char)block[6])), block[4], eventdisplay);
+		}
+		break;
+	case MNG_KVM_KEY: // Key
+		{
+			if (size != 6) break;
+			if (g_enableEvents)
+			{
+				if (logFile) { fprintf(logFile, "KeyAction(%u, %d)\n", ((unsigned char*)block)[5], block[4]); fflush(logFile); }
+				KeyAction(((unsigned char*)block)[5], block[4], eventdisplay);
+			}
+			break;
+		}
+	case MNG_KVM_MOUSE: // Mouse
+		{
+			int x, y;
+			short w = 0;
+			if (size == 10 || size == 12)
+			{
+				x = ((int)ntohs(((unsigned short*)(block))[3]));
+				y = ((int)ntohs(((unsigned short*)(block))[4]));
+				if (size == 12) w = ((short)ntohs(((short*)(block))[5]));
+				if (logFile) { fprintf(logFile, "RemoteMouseMove: (%d, %d)\n", x, y); }
+				// printf("x:%d, y:%d, b:%d, w:%d\n", x, y, block[5], w);
+				if (g_enableEvents)
+				{
+					remoteMouseX = x, remoteMouseY = y;
+					MouseAction(x, y, (int)(unsigned char)(block[5]), w, eventdisplay);
+				}
+			}
+			break;
+		}
+	case MNG_KVM_COMPRESSION: // Compression
+		{
+			if (size >= 10) { int fr = ((int)ntohs(((unsigned short*)(block + 8))[0])); if (fr >= 20 && fr <= 5000) FRAME_RATE_TIMER = fr; }
+			if (size >= 8) { int ns = ((int)ntohs(((unsigned short*)(block + 6))[0])); if (ns >= 64 && ns <= 4096) SCALING_FACTOR_NEW = ns; }
+			if (size >= 6) { set_tile_compression((int)block[4], (int)block[5]); }
+			COMPRESSION_RATIO = 100;
+			break;
+		}
+	case MNG_KVM_REFRESH: // Refresh
+		{
+			kvm_send_resolution();
+
+			int row, col;
+			if (size != 4) break;
+			if (g_tileInfo == NULL) {
+				if ((g_tileInfo = (struct tileInfo_t **) malloc(TILE_HEIGHT_COUNT * sizeof(struct tileInfo_t *))) == NULL) ILIBCRITICALEXIT(254);
+				for (row = 0; row < TILE_HEIGHT_COUNT; row++) {
+					if ((g_tileInfo[row] = (struct tileInfo_t *) malloc(TILE_WIDTH_COUNT * sizeof(struct tileInfo_t))) == NULL) ILIBCRITICALEXIT(254);
+				}
+			}
+			for (row = 0; row < TILE_HEIGHT_COUNT; row++) {
+				for (col = 0; col < TILE_WIDTH_COUNT; col++) {
+					g_tileInfo[row][col].crc = 0xFF;
+					g_tileInfo[row][col].flag = 0;
+				}
+			}
+			break;
+		}
+	case MNG_KVM_PAUSE: // Pause
+		{
+			if (size != 5) break;
+			g_remotepause = block[4];
+			break;
+		}
+	case MNG_KVM_FRAME_RATE_TIMER:
+		{
+			int fr = ((int)ntohs(((unsigned short*)(block))[2]));
+			if (fr >= 20 && fr <= 5000) FRAME_RATE_TIMER = fr;
+			break;
+		}
+	case MNG_KVM_GET_DISPLAYS:
+		{
+			kvm_send_display_list();
+			break;
+		}
+	case MNG_KVM_SET_DISPLAY:
+		{
+			if (ntohs(((unsigned short*)(block))[2]) == CURRENT_DISPLAY_ID) { break; } // Don't do anything
+			CURRENT_DISPLAY_ID = ntohs(((unsigned short*)(block))[2]);
+			change_display = 1;
+			break;
+		}
+	}
+	return size;
+}
+
+
+int kvm_relay_feeddata(char* buf, int len)
+{
+	ssize_t written = 0;
+
+	// Write the reply to the pipe.
+	//fprintf(logFile, "Writing to slave in kvm_relay_feeddata\n");
+	written = write(
+		master2slave[1],			// handle to pipe
+		buf,			// buffer to write from
+		len);
+	fsync(master2slave[1]);
+	//fprintf(logFile, "Written %d bytes to slave in kvm_relay_feeddata\n", written);
+
+	if (written == -1) return 0;
+	if (len != (int)written) return written;
+	return len;
+}
+
+// Set the KVM pause state
+void kvm_pause(int pause)
+{
+	g_pause = pause;
+}
+
+void kvm_server_jpegerror(char *msg)
+{
+	int msgLen = strnlen_s(msg, 255);
+	char *buffer = (char*)ILibMemory_SmartAllocate(msgLen + 4);
+
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_ERROR);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)(msgLen + 4));	// Write the size
+	memcpy_s(buffer + 4, msgLen, msg, msgLen);
+
+	ignore_result(write(slave2master[1], buffer, ILibMemory_Size(buffer)));
+}
+
+#pragma pack(push, 1)
+typedef struct bitmapdata
+{
+	int a;
+	int r;
+	int g;
+	int b;
+}bitmapdata;
+
+typedef struct bitmapdata2
+{
+	unsigned char b;
+	unsigned char g;
+	unsigned char r;
+	unsigned char a;
+}bitmapdata2;
+#pragma pack(pop)
+
+void kvm_test_disaplymatrix(char *source, int width, int height)
+{
+	int i;
+	int row = 0, column = 0;
+	for (i = 0; i < (width*height); ++i)
+	{
+		printf("[%d, %d, %d, %d] ", ((bitmapdata*)source)[i].a, ((bitmapdata*)source)[i].r, ((bitmapdata*)source)[i].g, ((bitmapdata*)source)[i].b);
+		if (++column == width)
+		{
+			column = 0;
+			++row;
+			printf("\n");
+		}
+	}
+}
+
+int kvm_createrect(char *sourcebitmap, int source_width, int source_height, int rx, int ry, int rw, int rh, char *buffer, int bufferSize)
+{
+	int i, len = rh * sizeof(bitmapdata*);
+	if (bufferSize < len || buffer == NULL) { return(len); }
+	memset(buffer, 0, len);
+
+	bitmapdata **rows = (bitmapdata**)buffer;
+	for (i = ry; (i - ry) < rh; ++i)
+	{
+		rows[i - ry] = (bitmapdata*)(sourcebitmap + (i*source_width * sizeof(bitmapdata)));
+	}
+
+	bitmapdata **rr = (bitmapdata**)buffer;
+	for (i = 0; i < rh; ++i)
+	{
+		rr[i] = &(rr[i][rx]);
+	}
+	return(0);
+}
+
+int kvm_createrect3(unsigned long *sourcebitmap, int source_width, int source_height, int rx, int ry, int rw, int rh, char *buffer, int bufferSize)
+{
+	int i, len = (rw * rh * sizeof(bitmapdata2)) + (rh * sizeof(bitmapdata2*));
+	if (bufferSize < len || buffer == NULL) { return(len); }
+	memset(buffer, 0, len);
+	
+	bitmapdata2 **ret = (bitmapdata2**)buffer;
+	bitmapdata2 *data = (bitmapdata2*)(buffer + (sizeof(bitmapdata2*) * rh));
+
+	int row = 0, col = 0;
+
+	for (i = 0; i < rh; ++i)
+	{
+		ret[i] = (bitmapdata2*)((char*)data + (i * rw * sizeof(bitmapdata2)));
+	}
+
+	for (i = 0; i < source_width*source_height; ++i, ++col)
+	{
+		if (col >= source_width) { col = 0; ++row; }
+		if (row >= ry && row < (ry + rh) &&
+			col >= rx && col < (rx + rw))
+		{
+			ret[row - rx][col - ry].a = (sourcebitmap[i] >> 24) & 0xFF;
+			ret[row - rx][col - ry].r = (sourcebitmap[i] >> 16) & 0xFF;
+			ret[row - rx][col - ry].g = (sourcebitmap[i] >> 8) & 0xFF;
+			ret[row - rx][col - ry].b = (sourcebitmap[i] >> 0) & 0xFF;
+		}
+	}
+
+	return(0);
+}
+int kvm_createrect2(char *sourcebitmap, int source_width, int source_height, int rx, int ry, int rw, int rh, char *buffer, int bufferSize)
+{
+	int i, len = rh * sizeof(bitmapdata2*);
+	if (bufferSize < len || buffer == NULL) { return(len); }
+	memset(buffer, 0, len);
+
+	bitmapdata2 **rows = (bitmapdata2**)buffer;
+
+	for (i = 0; i < rh; ++i)
+	{
+		rows[i] = (bitmapdata2*)(sourcebitmap + ((i + ry)*source_width * sizeof(bitmapdata2)) + (rx * sizeof(bitmapdata2)));
+	}
+
+	return(0);
+}
+void bitblt(char *sourcebitmap, int source_width, int source_height, int sx, int sy, int rw, int rh, char *destbitmap, int dest_width, int dest_height, int dx, int dy, int rmode)
+{
+	int x, y;
+	char *srect, *drect;
+	int srectLen = kvm_createrect3((unsigned long*)sourcebitmap, source_width, source_height, sx, sy, rw, rh, NULL, 0);
+	int drectLen = kvm_createrect2(destbitmap, dest_width, dest_height, dx, dy, rw, rh, NULL, 0);
+
+	srect = ILibMemory_SmartAllocate(srectLen);
+	drect = ILibMemory_SmartAllocate(drectLen);
+
+	kvm_createrect3((unsigned long*)sourcebitmap, source_width, source_height, sx, sy, rw, rh, srect, srectLen);
+	kvm_createrect2(destbitmap, dest_width, dest_height, dx, dy, rw, rh, drect, drectLen);
+
+	for (y = 0; y < rh; ++y)
+	{
+		for (x = 0; x < rw; ++x)
+		{
+			if (((bitmapdata2**)srect)[y][x].a > 128)
+			{
+				((bitmapdata2**)drect)[y][x].r = (255 - ((bitmapdata2**)srect)[y][x].r);
+				((bitmapdata2**)drect)[y][x].g = (255 - ((bitmapdata2**)srect)[y][x].g);
+				((bitmapdata2**)drect)[y][x].b = (255 - ((bitmapdata2**)srect)[y][x].b);
+			}
+		}
+	}
+
+	ILibMemory_Free(srect);
+	ILibMemory_Free(drect);
+}
+
+void kvm_server_sighandler(int signum, siginfo_t *info, void *context)
+{
+	g_shutdown = 1;
+}
 void* kvm_server_mainloop(void* parm)
 {
 	int maxsleep;
@@ -425,6 +956,9 @@ void* kvm_server_mainloop(void* parm)
 	int rx, ry, wx, wy, rs;
 	unsigned int mr;
 	char *cimage;
+	int isWayland = 0;
+	int pipewire_node = 0;
+	char *pwNode = NULL;
 
 	int x, y, height, width, r, c;
 	int sentHideCursor = 0;
@@ -449,9 +983,8 @@ void* kvm_server_mainloop(void* parm)
 	XEvent XE;
 
 	unsigned short currentDisplayId = 0;
-	int isWayland = 0;
 
-	if (logFile) { fprintf(logFile, "Checking $DISPLAY and $WAYLAND_DISPLAY\n"); fflush(logFile); }
+	if (logFile) { fprintf(logFile, "Checking $DISPLAY/$WAYLAND_DISPLAY\n"); fflush(logFile); }
 	for (char **env = environ; *env; ++env)
 	{
 		int envLen = (int)strnlen_s(*env, INT_MAX);
@@ -463,24 +996,29 @@ void* kvm_server_mainloop(void* parm)
 				currentDisplayId = (unsigned short)atoi(*env + i + 2);
 				if (logFile) { fprintf(logFile, "ENV[DISPLAY] = %s\n", *env + i + 2); fflush(logFile); }
 			}
-			if (i == 15 && strncmp("WAYLAND_DISPLAY", *env, 15) == 0)
+			else if (i == 15 && strncmp("WAYLAND_DISPLAY", *env, 15) == 0)
 			{
 				isWayland = 1;
 				if (logFile) { fprintf(logFile, "ENV[WAYLAND_DISPLAY] = %s\n", *env + i + 2); fflush(logFile); }
 			}
 		}
 	}
-
-	if (isWayland)
-	{
-		extern void uinput_init();
-		uinput_init();
-	}
+	pwNode = getenv("MESH_PIPEWIRE_NODE");
+	if (pwNode != NULL && pwNode[0] != 0) { pipewire_node = atoi(pwNode); }
 
 	// Init the kvm
 	if (logFile) { fprintf(logFile, "Before kvm_init(%d).\n", currentDisplayId); fflush(logFile); }
-	if (kvm_init(currentDisplayId) != 0 && !isWayland) { return (void*)-1; }
+	if (kvm_init(currentDisplayId) != 0) { return (void*)-1; }
 	kvm_send_display_list();
+	if (isWayland) { uinput_init(); }
+	if (pipewire_node > 0)
+	{
+		if (!pw_client_init() || !pw_client_start_streaming((uint32_t)pipewire_node))
+		{
+			kvm_send_error("PipeWire startup failed");
+			return (void*)-1;
+		}
+	}
 	//fprintf(logFile, "After kvm_init.\n"); fflush(logFile);
 
 	g_shutdown = 0;
@@ -492,34 +1030,14 @@ void* kvm_server_mainloop(void* parm)
 	action.sa_flags = SA_SIGINFO;
 	ignore_result(sigaction(SIGTERM, &action, NULL));
 
+	//pthread_create(&kvmthread, NULL, kvm_mainloopinput, parm);
+	//fprintf(logFile, "Created the kvmthread.\n"); fflush(logFile);
+
 	int ptr = 0;
 	int ptr2 = 0;
 	int len = 0;
 	char pchRequest2[30000];
 	ssize_t cbBytesRead = 0;
-
-	char *pw_node_env = getenv("MESH_PIPEWIRE_NODE");
-	int pw_node_id = pw_node_env ? atoi(pw_node_env) : 0;
-	
-	if (pw_node_id > 0)
-	{
-		if (logFile) fprintf(logFile, "KVM: Selecting Wayland/PipeWire capture backend (Node ID: %d)\n", pw_node_id);
-		extern int pw_client_init();
-		extern int pw_client_start_streaming(uint32_t node_id);
-		if (!pw_client_init() || !pw_client_start_streaming(pw_node_id)) {
-			if (logFile) fprintf(logFile, "KVM Critical: PipeWire initialization failed. Closing session.\n");
-			g_shutdown = 1;
-		}
-	}
-	else if (!isWayland)
-	{
-		if (logFile) fprintf(logFile, "KVM: Selecting X11/XShm capture backend\n");
-	}
-	else
-	{
-		if (logFile) fprintf(logFile, "KVM Critical: Running on Wayland but no PipeWire node provided. Capture unavailable.\n");
-		g_shutdown = 1;
-	}
 
 	while (!g_shutdown) 
 	{
@@ -533,136 +1051,358 @@ void* kvm_server_mainloop(void* parm)
 #endif
 			}
 		}
-		
-		if (pw_node_id == 0)
+		if (pipewire_node == 0)
 		{
-			// X11 Path
 			CheckDesktopSwitch(1);
+
 			imagedisplay = x11_exports->XOpenDisplay(CURRENT_XDISPLAY);
 			if (imagedisplay == NULL) { g_shutdown = 1; break; }
 
 			if (DisplayWidth(imagedisplay, CURRENT_DISPLAY_ID) != SCREEN_WIDTH ||
 				DisplayHeight(imagedisplay, CURRENT_DISPLAY_ID) != SCREEN_HEIGHT ||
-				DefaultDepth(imagedisplay, CURRENT_DISPLAY_ID) != SCREEN_DEPTH)
+				DefaultDepth(eventdisplay, CURRENT_DISPLAY_ID) != SCREEN_DEPTH)
 			{
+				int old = TILE_HEIGHT_COUNT;
 				SCREEN_HEIGHT = DisplayHeight(imagedisplay, CURRENT_DISPLAY_ID);
 				SCREEN_WIDTH = DisplayWidth(imagedisplay, CURRENT_DISPLAY_ID);
 				SCREEN_DEPTH = DefaultDepth(imagedisplay, CURRENT_DISPLAY_ID);
 				if (logFile) { fprintf(logFile, "SLAVE/KVM Resolution Changed: %d x %d x %d bpp\n", SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_DEPTH); fflush(logFile); }
-				kvm_send_resolution();
-				reset_tile_info(TILE_HEIGHT_COUNT);
+
 				TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
 				TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
-				x11_exports->XCloseDisplay(imagedisplay);
-				continue;
+				if (SCREEN_WIDTH % TILE_WIDTH) { TILE_WIDTH_COUNT++; }
+				if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+
+				kvm_send_resolution();
+				reset_tile_info(old);
 			}
+		}
 
-			image = x11ext_exports->XShmCreateImage(imagedisplay,
-				DefaultVisual(imagedisplay, SCREEN_NUM),
-				SCREEN_DEPTH,
-				ZPixmap, NULL, &shminfo, SCREEN_WIDTH, SCREEN_HEIGHT);
-			shminfo.shmid = shmget(IPC_PRIVATE, image->bytes_per_line * image->height, IPC_CREAT | 0777);
-			shminfo.shmaddr = image->data = shmat(shminfo.shmid, 0, 0);
-			shminfo.readOnly = False;
-			x11ext_exports->XShmAttach(imagedisplay, &shminfo);
-			x11ext_exports->XShmGetImage(imagedisplay, RootWindowOfScreen(ScreenOfDisplay(imagedisplay, CURRENT_DISPLAY_ID)), image, 0, 0, AllPlanes);
 
-			if (image == NULL) { g_shutdown = 1; }
-			else {
-				getScreenBuffer((char **)&desktop, &desktopsize, image);
+		FD_ZERO(&readset);
+		FD_ZERO(&errorset);
+		FD_ZERO(&writeset);
+		tv.tv_sec = 0;
+		tv.tv_usec = 0;
+		FD_SET(master2slave[0], &readset);
+		if (select(FD_SETSIZE, &readset, &writeset, &errorset, &tv) > 0 && FD_ISSET(master2slave[0], &readset))
+		{
+
+			//fprintf(logFile, "Reading from master in kvm_mainloopinput\n");
+			cbBytesRead = read(master2slave[0], pchRequest2 + len, 30000 - len);
+			//fprintf(logFile, "Read %d bytes from master in kvm_mainloopinput\n", cbBytesRead);
+			if (cbBytesRead == -1 || cbBytesRead == 0 || g_shutdown)
+			{
+				g_shutdown = 1;
+				break;
+			}
+			len += cbBytesRead;
+			ptr2 = 0;
+			while ((ptr2 = kvm_server_inputdata((char*)pchRequest2 + ptr, cbBytesRead - ptr)) != 0) { ptr += ptr2; }
+			if (ptr == len) { len = 0; ptr = 0; }
+		}
+
+			if (pipewire_node == 0)
+			{
+				if (cursordisplay == NULL)
+				{
+					if ((cursordisplay = x11_exports->XOpenDisplay(CURRENT_XDISPLAY)))
+					{
+						Window rootwin = x11_exports->XRootWindow(cursordisplay, CURRENT_DISPLAY_ID);
+						if (xfixes_exports->XFixesQueryExtension(cursordisplay, &event_base, &error_base))
+						{
+							xfixes_exports->XFixesSelectCursorInput(cursordisplay, rootwin, 1);
+							x11_exports->XSync(cursordisplay, 0);
+							cursor_descriptor = x11_exports->XConnectionNumber(cursordisplay);
+						}
+						curcursor = kvm_fetch_currentCursor(cursordisplay);
+
+						if (xkb_exports != NULL)
+						{
+							int kberror_base = 0, major = 0, minor = 0, opcode = 0;
+							if (xkb_exports->XkbQueryExtension(cursordisplay, &opcode, &kbevent_base, &kberror_base, &major, &minor))
+							{
+								xkb_exports->XkbSelectEvents(cursordisplay, XkbUseCoreKbd, XkbStateNotifyMask, XkbStateNotifyMask);
+							}
+						}
+					}
+				}
+				else if (cursor_descriptor > 0)
+				{
+					FD_ZERO(&readset);
+					FD_ZERO(&errorset);
+					FD_ZERO(&writeset);
+					tv.tv_sec = 0;
+					tv.tv_usec = 0;
+					FD_SET(cursor_descriptor, &readset);
+					if (select(FD_SETSIZE, &readset, &writeset, &errorset, &tv) > 0 && FD_ISSET(cursor_descriptor, &readset))
+					{
+						while (x11_exports->XPending(cursordisplay))
+						{
+							x11_exports->XNextEvent(cursordisplay, &XE);
+							if (XE.type == (event_base + 1))
+							{
+								char buffer[8];
+								char *name = NULL;
+
+								if (sizeof(void*) == 8)
+								{
+									if (((uint64_t*)((char*)&XE + 64))[0] != 0) { name = x11_exports->XGetAtomName(cursordisplay, ((Atom*)((char*)&XE + 64))[0]); }
+								}
+								else
+								{
+									if (((uint32_t*)((char*)&XE + 32))[0] != 0) { name = x11_exports->XGetAtomName(cursordisplay, ((Atom*)((char*)&XE + 32))[0]); }
+								}
+
+								if (name != NULL)
+								{
+									if (strcmp(name, "bottom_left_corner") == 0 || strcmp(name, "sw-resize") == 0) { curcursor = KVM_MouseCursor_SIZENESW; }
+									if (strcmp(name, "bottom_right_corner") == 0 || strcmp(name, "se-resize") == 0) { curcursor = KVM_MouseCursor_SIZENWSE; }
+									if (strcmp(name, "bottom_side") == 0) { curcursor = KVM_MouseCursor_SIZENS; }
+									if (strcmp(name, "fleur") == 0) { curcursor = KVM_MouseCursor_SIZEALL; }
+									if (strcmp(name, "hand1") == 0 || strcmp(name, "pointer") == 0 || strcmp(name, "hand2") == 0) { curcursor = KVM_MouseCursor_HAND; }
+									if (strcmp(name, "left_ptr") == 0) { curcursor = KVM_MouseCursor_ARROW; }
+									if (strcmp(name, "left_side") == 0 || strcmp(name, "w-resize") == 0 || strcmp(name, "e-resize") == 0 || strcmp(name, "right_side") == 0) { curcursor = KVM_MouseCursor_SIZEWE; }
+									if (strcmp(name, "top_left_corner") == 0 || strcmp(name, "nw-resize") == 0) { curcursor = KVM_MouseCursor_SIZENWSE; }
+									if (strcmp(name, "top_right_corner") == 0 || strcmp(name, "ne-resize") == 0) { curcursor = KVM_MouseCursor_SIZENESW; }
+									if (strcmp(name, "top_side") == 0 || strcmp(name, "n-resize") == 0 || strcmp(name, "s-resize") == 0 || strcmp(name, "bottom_side") == 0) { curcursor = KVM_MouseCursor_SIZENS; }
+									if (strcmp(name, "watch") == 0) { curcursor = KVM_MouseCursor_WAIT; }
+									if (strcmp(name, "xterm") == 0 || strcmp(name, "ibeam") == 0 || strcmp(name, "text") == 0) { curcursor = KVM_MouseCursor_IBEAM; }
+									x11_exports->XFree(name);
+								}
+								else
+								{
+									curcursor = kvm_fetch_currentCursor(cursordisplay);
+								}
+
+								if (sentHideCursor == 0)
+								{
+									((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_MOUSE_CURSOR);
+									((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)5);
+									buffer[4] = (char)curcursor;
+									written = write(slave2master[1], buffer, 5);
+									fsync(slave2master[1]);
+								}
+							}
+						}
+					}
+				}
+
+				image = x11ext_exports->XShmCreateImage(imagedisplay, DefaultVisual(imagedisplay, SCREEN_NUM), SCREEN_DEPTH, ZPixmap, NULL, &shminfo, SCREEN_WIDTH, SCREEN_HEIGHT);
+				shminfo.shmid = shmget(IPC_PRIVATE, image->bytes_per_line * image->height, IPC_CREAT | 0777);
+				shminfo.shmaddr = image->data = shmat(shminfo.shmid, 0, 0);
+				shminfo.readOnly = False;
+				x11ext_exports->XShmAttach(imagedisplay, &shminfo);
+
+				x11ext_exports->XShmGetImage(imagedisplay, RootWindowOfScreen(ScreenOfDisplay(imagedisplay, CURRENT_DISPLAY_ID)), image, 0, 0, AllPlanes);
+				if (image == NULL) { g_shutdown = 1; }
+				else
+				{
+					rs = x11_exports->XQueryPointer(imagedisplay, RootWindowOfScreen(ScreenOfDisplay(imagedisplay, CURRENT_DISPLAY_ID)), &rr, &cr, &rx, &ry, &wx, &wy, &mr);
+					if (rs == 1 && cursordisplay != NULL)
+					{
+						if (gRemoteMouseRenderDefault != 0 || (remoteMouseX != rx && remoteMouseY != ry))
+						{
+							cimage = (char*)xfixes_exports->XFixesGetCursorImage(cursordisplay);
+							unsigned short w = ((unsigned short*)(cimage + 4))[0];
+							unsigned short h = ((unsigned short*)(cimage + 6))[0];
+							unsigned short xhot = ((unsigned short*)(cimage + 8))[0];
+							unsigned short yhot = ((unsigned short*)(cimage + 10))[0];
+							unsigned short mx = rx - xhot, my = ry - yhot;
+							char *pixels = cimage + (sizeof(void*) == 8 ? 24 : 16);
+
+							if (xhot > rx) { mx = 0; } else if ((mx + w) > SCREEN_WIDTH) { mx = SCREEN_WIDTH - w; }
+							if (yhot > ry) { my = 0; } else if ((my + h) > SCREEN_HEIGHT) { my = SCREEN_HEIGHT - h; }
+							bitblt(pixels, (int)w, (int)h, 0, 0, (int)w, (int)h, image->data, SCREEN_WIDTH, SCREEN_HEIGHT, mx, my, 1);
+							if (sentHideCursor == 0)
+							{
+								char tmpbuffer[8];
+								sentHideCursor = 1;
+								((unsigned short*)tmpbuffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_MOUSE_CURSOR);
+								((unsigned short*)tmpbuffer)[1] = (unsigned short)htons((unsigned short)5);
+								tmpbuffer[4] = (char)KVM_MouseCursor_NONE;
+								written = write(slave2master[1], tmpbuffer, 5);
+								fsync(slave2master[1]);
+							}
+							x11_exports->XFree(cimage);
+						}
+						else
+						{
+							if (sentHideCursor != 0)
+							{
+								char tmpbuffer[8];
+								sentHideCursor = 1;
+								((unsigned short*)tmpbuffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_MOUSE_CURSOR);
+								((unsigned short*)tmpbuffer)[1] = (unsigned short)htons((unsigned short)5);
+								tmpbuffer[4] = (char)curcursor;
+								written = write(slave2master[1], tmpbuffer, 5);
+								fsync(slave2master[1]);
+							}
+							sentHideCursor = 0;
+						}
+					}
+					getScreenBuffer((char **)&desktop, &desktopsize, image);
+				}
+
 				x11ext_exports->XShmDetach(imagedisplay, &shminfo);
-				XDestroyImage(image);
+				XDestroyImage(image); image = NULL;
 				shmdt(shminfo.shmaddr);
 				shmctl(shminfo.shmid, IPC_RMID, 0);
+
+				if (imagedisplay != NULL)
+				{
+					x11_exports->XCloseDisplay(imagedisplay);
+					imagedisplay = NULL;
+				}
 			}
-			x11_exports->XCloseDisplay(imagedisplay);
-		}
-		else
-		{
-			// PipeWire Path
-			void *pw_data;
-			int pw_w, pw_h, pw_s, pw_f;
-			extern int pw_client_get_frame(void **data, int *width, int *height, int *stride, int *format);
-			if (pw_client_get_frame(&pw_data, &pw_w, &pw_h, &pw_s, &pw_f))
+			else
 			{
-				if (pw_w != SCREEN_WIDTH || pw_h != SCREEN_HEIGHT)
+				void *pwData = NULL;
+				int pwW = 0, pwH = 0, pwStride = 0, pwFormat = 0;
+				if (!pw_client_get_frame(&pwData, &pwW, &pwH, &pwStride, &pwFormat))
 				{
-					SCREEN_WIDTH = pw_w;
-					SCREEN_HEIGHT = pw_h;
-					if (logFile) { fprintf(logFile, "SLAVE/KVM PipeWire Resolution Changed: %d x %d\n", SCREEN_WIDTH, SCREEN_HEIGHT); fflush(logFile); }
-					kvm_send_resolution();
-					reset_tile_info(TILE_HEIGHT_COUNT);
-					TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-					TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
-					continue;
+					g_shutdown = 1;
 				}
-				getScreenBufferFromPipeWire((char **)&desktop, &desktopsize, pw_data, pw_w, pw_h, pw_s, pw_f);
-			}
-			else { g_shutdown = 1; }
-		}
-
-		if (g_shutdown) break;
-
-		for (r = 0; r < TILE_HEIGHT_COUNT; r++) {
-			for (c = 0; c < TILE_WIDTH_COUNT; c++) {
-				height = TILE_HEIGHT * r;
-				width = TILE_WIDTH * c;
-
-				if (g_shutdown) { c = TILE_WIDTH_COUNT; r = TILE_HEIGHT_COUNT; break; }
-
-				if (g_tileInfo[r][c].flag == TILE_SENT || g_tileInfo[r][c].flag == TILE_DONT_SEND) {
-					continue;
-				}
-
-				getTileAt(width, height, &buf, &tilesize, desktop, desktopsize, r, c);
-
-				if (buf && !g_shutdown)
+				else
 				{
-					written = write(slave2master[1], buf, tilesize);
-					fsync(slave2master[1]);
-					free(buf);
-					if (written == -1) { g_shutdown = 1; break; }
+					if (pwW != SCREEN_WIDTH || pwH != SCREEN_HEIGHT)
+					{
+						int old = TILE_HEIGHT_COUNT;
+						SCREEN_WIDTH = pwW;
+						SCREEN_HEIGHT = pwH;
+						TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
+						TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
+						if (SCREEN_WIDTH % TILE_WIDTH) { TILE_WIDTH_COUNT++; }
+						if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+						kvm_send_resolution();
+						reset_tile_info(old);
+					}
+					getScreenBufferFromPipeWire((char **)&desktop, &desktopsize, pwData, pwW, pwH, pwStride, pwFormat);
 				}
 			}
+
+			if (!g_shutdown && desktop != NULL)
+			{
+				for (y = 0; y < TILE_HEIGHT_COUNT; y++)
+				{
+					for (x = 0; x < TILE_WIDTH_COUNT; x++)
+					{
+						height = TILE_HEIGHT * y;
+						width = TILE_WIDTH * x;
+						if (g_tileInfo[y][x].flag == TILE_SENT || g_tileInfo[y][x].flag == TILE_DONT_SEND) { continue; }
+						getTileAt(width, height, &buf, &tilesize, desktop, desktopsize, y, x);
+						if (buf && !g_shutdown)
+						{
+							written = write(slave2master[1], buf, tilesize);
+							fsync(slave2master[1]);
+							free(buf);
+							if (written == -1) { g_shutdown = 1; break; }
+						}
+					}
+					if (g_shutdown) { break; }
+				}
+			}
+
+		// We can't go full speed here, we need to slow this down.
+		height = FRAME_RATE_TIMER;
+		while (!g_shutdown && height > 0)
+		{
+			if (height > 50)
+			{
+				height -= 50;
+				maxsleep = 50000;
+			}
+			else 
+			{
+				maxsleep = height * 1000;
+				height = 0;
+			}
+
+			usleep(maxsleep);
 		}
 	}
 
-	if (logFile) { fprintf(logFile, "KVM Slave shutting down...\n"); fflush(logFile); }
-	
-	extern void uinput_close();
-	extern void pw_client_cleanup();
+	if (desktop != NULL) { free(desktop); desktop = NULL; }
 	uinput_close();
 	pw_client_cleanup();
+	close(slave2master[1]);
+	close(master2slave[0]);
+	slave2master[1] = 0;
+	master2slave[0] = 0;
 
-	if (desktop != NULL) free(desktop);
-	if (g_tileInfo != NULL) 
+	//ILIBLOGMESSAGEX("UNMAPPING ALL");
+
+	KeyActionUnicode_UNMAP_ALL(eventdisplay);
+	x11_exports->XCloseDisplay(eventdisplay);
+	eventdisplay  = NULL;
+
+	if (cursordisplay != NULL)
 	{
-		for (r = 0; r < TILE_HEIGHT_COUNT; r++) free(g_tileInfo[r]);
-		free(g_tileInfo);
+		x11_exports->XCloseDisplay(cursordisplay);
+		cursordisplay = NULL;
 	}
+
+	if (g_tileInfo != NULL)
+	{
+		for (r = 0; r < TILE_HEIGHT_COUNT; r++) { free(g_tileInfo[r]); }
+		free(g_tileInfo);
+		g_tileInfo = NULL;
+	}
+	if(tilebuffer != NULL) { free(tilebuffer); tilebuffer = NULL; }
 	return (void*)0;
 }
 
-void* kvm_relay_readSink(void *pipe, char *buffer, int bufferLen, int *interrupted)
+void kvm_relay_readSink(ILibProcessPipe_Pipe sender, char *buffer, size_t bufferLen, size_t* bytesConsumed)
 {
-	ILibKVM_WriteHandler writeHandler = (ILibKVM_WriteHandler)((void**)ILibMemory_Extra(pipe))[0];
-	void *reserved = ((void**)ILibMemory_Extra(pipe))[1];
-	void *chain = ((void**)ILibMemory_Extra(pipe))[2];
+	ILibKVM_WriteHandler writeHandler = (ILibKVM_WriteHandler)((void**)ILibMemory_Extra(sender))[0];
+	void *reserved = ((void**)ILibMemory_Extra(sender))[1];
+	unsigned short size;
 
-	UNREFERENCED_PARAMETER(chain);
-	UNREFERENCED_PARAMETER(interrupted);
+	if (bufferLen > 4)
+	{
+		if (ntohs(((unsigned short*)(buffer))[0]) == (unsigned short)MNG_JUMBO)
+		{
+			if (bufferLen > 8)
+			{
+				if (bufferLen >= (8 + (int)ntohl(((unsigned int*)(buffer))[1])))
+				{
+					*bytesConsumed = 8 + (int)ntohl(((unsigned int*)(buffer))[1]);
+					writeHandler(buffer, *bytesConsumed, reserved);
+					return;
+				}
+			}
+		}
+		else
+		{
+			size = ntohs(((unsigned short*)(buffer))[1]);
+			if (size <= bufferLen)
+			{
+				*bytesConsumed = size;
+				writeHandler(buffer, size, reserved);
+				return;
+			}
+		}
+	}
+	*bytesConsumed = 0;
 
-	return((void*)(uint64_t)writeHandler(buffer, bufferLen, reserved));
 }
 
-void kvm_relay_brokenPipeSink_2(void *chain, void *user)
-{
-	UNREFERENCED_PARAMETER(chain);
-	UNREFERENCED_PARAMETER(user);
-	kvm_cleanup();
-}
+#include "../../../microstack/ILibParsers.h"
 
-void kvm_relay_brokenPipeSink(void *sender)
+void kvm_relay_brokenPipeSink_2(void *sender)
+{
+	ILibKVM_WriteHandler writeHandler = (ILibKVM_WriteHandler)((void**)ILibMemory_Extra(sender))[0];
+	void *reserved = ((void**)ILibMemory_Extra(sender))[1];
+	char msg[] = "KVM Child process has unexpectedly exited";
+	char buffer[4096];
+
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_ERROR);		// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)(sizeof(msg) + 3));// Write the size
+	memcpy_s(buffer + 4, sizeof(msg) - 1, msg, sizeof(msg) - 1);
+
+	writeHandler(buffer, sizeof(msg) + 3, reserved);
+}
+void kvm_relay_brokenPipeSink(ILibProcessPipe_Pipe sender)
 {
 	void *chain = ((void**)ILibMemory_Extra(sender))[2];
 
@@ -733,17 +1473,17 @@ void* kvm_relay_restart(int paused, void *processPipeMgr, ILibKVM_WriteHandler w
 		}
 
 
-		//fprintf(logFile, "Starting kvm_server_mainloop\n");
-		if (authToken != NULL) { setenv("XAUTHORITY", authToken, 1); }
-		if (dispid != NULL) { setenv("DISPLAY", dispid, 1); }
-		if (pipewire_node > 0)
-		{
-			char pw_buf[16];
-			snprintf(pw_buf, 16, "%d", pipewire_node);
-			setenv("MESH_PIPEWIRE_NODE", pw_buf, 1);
-		}
+			//fprintf(logFile, "Starting kvm_server_mainloop\n");
+			if (authToken != NULL) { setenv("XAUTHORITY", authToken, 1); }
+			if (dispid != NULL) { setenv("DISPLAY", dispid, 1); }
+			if (pipewire_node > 0)
+			{
+				char tmpNode[32];
+				snprintf(tmpNode, sizeof(tmpNode), "%d", pipewire_node);
+				setenv("MESH_PIPEWIRE_NODE", tmpNode, 1);
+			}
 
-		kvm_server_mainloop((void*)0);
+			kvm_server_mainloop((void*)0);
 		exit(0);
 		return(NULL);
 	}

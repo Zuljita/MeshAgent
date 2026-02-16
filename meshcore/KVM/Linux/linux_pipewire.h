@@ -18,8 +18,13 @@ limitations under the License.
 #define LINUX_PIPEWIRE_H_
 
 #include <stdint.h>
+#include <stddef.h>
 
 // Forward declarations for PipeWire types to avoid hard header dependency during compilation
+struct spa_dict;
+struct spa_pod;
+struct pw_properties;
+struct pw_stream_events;
 struct pw_main_loop;
 struct pw_context;
 struct pw_core;
@@ -38,7 +43,7 @@ typedef struct pipewire_exports {
     struct pw_core* (*pw_context_connect)(struct pw_context *context, struct pw_properties *props, size_t user_data_size);
     struct pw_stream* (*pw_stream_new_simple)(struct pw_main_loop *loop, const char *name, struct pw_properties *props, const struct pw_stream_events *events, void *data);
     void (*pw_stream_destroy)(struct pw_stream *stream);
-    int (*pw_stream_connect)(struct pw_stream *stream, enum pw_direction direction, uint32_t target_id, enum pw_stream_flags flags, const struct spa_pod **params, uint32_t n_params);
+    int (*pw_stream_connect)(struct pw_stream *stream, int direction, uint32_t target_id, uint32_t flags, const struct spa_pod **params, uint32_t n_params);
     struct pw_buffer* (*pw_stream_dequeue_buffer)(struct pw_stream *stream);
     int (*pw_stream_queue_buffer)(struct pw_stream *stream, struct pw_buffer *buffer);
 } pipewire_exports;

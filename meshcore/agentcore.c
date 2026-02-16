@@ -1171,7 +1171,7 @@ void ILibDuktape_MeshAgent_RemoteDesktop_SendError(RemoteDesktop_Ptrs* ptrs, cha
 #endif
 
 #if defined(_POSIX) && defined(_LINKVM) && !defined(__APPLE__)
-extern void* kvm_relay_restart(int paused, void *processPipeMgr, ILibKVM_WriteHandler writeHandler, void *reserved, int uid, char* authToken, char *dispid);
+extern void* kvm_relay_restart(int paused, void *processPipeMgr, ILibKVM_WriteHandler writeHandler, void *reserved, int uid, char* authToken, char *dispid, int pipewire_node);
 duk_ret_t ILibDuktape_MeshAgent_userChanged(duk_context *ctx)
 {
 	char *d, *x;
@@ -1212,7 +1212,7 @@ duk_ret_t ILibDuktape_MeshAgent_userChanged(duk_context *ctx)
 		duk_put_prop_string(ctx, -2, REMOTE_DESKTOP_UID);	// [stream]
 		duk_pop(ctx);										// ...
 
-		ptrs->kvmPipe = kvm_relay_restart(0, agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, id, x, d);
+		ptrs->kvmPipe = kvm_relay_restart(0, agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, id, x, d, -1);
 	}
 	return(0);
 }
@@ -1369,17 +1369,33 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 						updateDisplay = Duktape_GetStringPropertyValue(ctx, -1, "display", NULL);
 						xdm = Duktape_GetStringPropertyValue(ctx, -1, "xdm", "");
 
-						if (strcmp(xdm, "xwayland") == 0 || strcmp(xdm, "wayland") == 0)
-						{
-							// For now, we still warn that it's Wayland, but we allow it to proceed
-							// so that we can implement Wayland support in the KVM slave.
-							Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Wayland/Xwayland detected. Proceeding with KVM setup.");
-						}
+							if (strcmp(xdm, "xwayland") == 0 || strcmp(xdm, "wayland") == 0)
+							{
+								Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Wayland/Xwayland detected. Proceeding with KVM setup.");
+								if (nodeId <= 0)
+								{
+									duk_push_sprintf(ctx, "(function(){ try { var WP = require('wayland-portal'); var p = new WP(%d); return p.prepareScreencastSync(); } catch(ex) { return null; } })()", console_uid);
+									if (duk_peval(ctx) == 0)
+									{
+										if (duk_is_object(ctx, -1))
+										{
+											duk_get_prop_string(ctx, -1, "nodeId");
+											if (duk_is_number(ctx, -1)) { nodeId = duk_get_int(ctx, -1); }
+											duk_pop(ctx);
+										}
+									}
+									else
+									{
+										MeshAgent_sendConsoleText(ctx, "Wayland portal setup error: %s", duk_safe_to_string(ctx, -1));
+									}
+									duk_pop(ctx);
+								}
+							}
 
-						if (console_uid != 0 && updateXAuth == NULL)
-						{
-							ILibDuktape_MeshAgent_RemoteDesktop_SendError(ptrs, "Xauthority not found! Is your DM configured to use X?");
-							duk_pop(ctx);
+							if (console_uid != 0 && updateXAuth == NULL && !(strcmp(xdm, "xwayland") == 0 || strcmp(xdm, "wayland") == 0))
+							{
+								ILibDuktape_MeshAgent_RemoteDesktop_SendError(ptrs, "Xauthority not found! Is your DM configured to use X?");
+								duk_pop(ctx);
 							return(1);
 						}
 					}
@@ -1405,11 +1421,26 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 				MeshAgent_sendConsoleText(ctx, "Error trying to determine XAUTHORITY/DISPLAY: %s ", duk_safe_to_string(ctx, -1));
 			}
 			needPop = 1;
-		}
+			}
 
-		Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Using uid: %d, XAUTHORITY: %s\n", console_uid, getenv("XAUTHORITY") == NULL ? updateXAuth : getenv("XAUTHORITY"));
-		ptrs->kvmPipe = kvm_relay_setup(agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, console_uid, updateXAuth, updateDisplay, nodeId);
-		if (needPop!= 0) {duk_pop(ctx); }
+			if (nodeId <= 0 && getenv("WAYLAND_DISPLAY") != NULL)
+			{
+				duk_push_sprintf(ctx, "(function(){ try { var WP = require('wayland-portal'); var p = new WP(%d); return p.prepareScreencastSync(); } catch(ex) { return null; } })()", console_uid);
+				if (duk_peval(ctx) == 0)
+				{
+					if (duk_is_object(ctx, -1))
+					{
+						duk_get_prop_string(ctx, -1, "nodeId");
+						if (duk_is_number(ctx, -1)) { nodeId = duk_get_int(ctx, -1); }
+						duk_pop(ctx);
+					}
+				}
+				duk_pop(ctx);
+			}
+
+			Duktape_Console_LogEx(ctx, ILibDuktape_LogType_Info1, "Using uid: %d, XAUTHORITY: %s\n", console_uid, getenv("XAUTHORITY") == NULL ? updateXAuth : getenv("XAUTHORITY"));
+			ptrs->kvmPipe = kvm_relay_setup(agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, console_uid, updateXAuth, updateDisplay, nodeId);
+			if (needPop!= 0) {duk_pop(ctx); }
 	#endif
 #endif
 		

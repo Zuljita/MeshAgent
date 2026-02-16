@@ -171,6 +171,62 @@ function WaylandPortal(uid) {
             }, 500);
         }, 500);
     };
+
+    // Synchronous path used by native getRemoteDesktop() to avoid async bridging in C.
+    // This currently supports unattended compositor APIs and returns null if unavailable.
+    this.prepareScreencastSync = function() {
+        try {
+            var p = require('promise');
+            if (p && p.wait) { return p.wait(this.prepareScreencast()); }
+        } catch (e) { }
+
+        if (!this.findSessionVars()) { return null; }
+        if (process.env['MESHAGENT_WAYLAND_UNATTENDED'] != '1') { return null; }
+
+        var desktop = this.env['XDG_CURRENT_DESKTOP'] ? this.env['XDG_CURRENT_DESKTOP'].toUpperCase() : '';
+        var child;
+        var m;
+
+        if (desktop.indexOf('GNOME') != -1) {
+            child = require('child_process').execFile('/bin/sh', ['sh'], { env: this.env });
+            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+            child.stdin.write(this.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.RemoteDesktop --print-reply /org/gnome/Mutter/RemoteDesktop org.gnome.Mutter.RemoteDesktop.CreateSession\nexit\n');
+            child.waitExit();
+            m = child.stdout.str.match(/object path "([^"]+)"/);
+            if (!m) { return null; }
+            var rdSessionPath = m[1];
+
+            child = require('child_process').execFile('/bin/sh', ['sh'], { env: this.env });
+            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+            child.stdin.write(this.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply /org/gnome/Mutter/ScreenCast org.gnome.Mutter.ScreenCast.CreateSession\nexit\n');
+            child.waitExit();
+            m = child.stdout.str.match(/object path "([^"]+)"/);
+            if (!m) { return null; }
+            var scSessionPath = m[1];
+
+            child = require('child_process').execFile('/bin/sh', ['sh'], { env: this.env });
+            child.stdin.write(this.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.RecordMonitor string:0 dict:string:variant:remote-desktop-session-id,string:' + rdSessionPath.split('/').pop() + '\nexit\n');
+            child.waitExit();
+
+            child = require('child_process').execFile('/bin/sh', ['sh'], { env: this.env });
+            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+            child.stdin.write(this.bins['dbus-send'] + ' --session --dest=org.gnome.Mutter.ScreenCast --print-reply ' + scSessionPath + ' org.gnome.Mutter.ScreenCast.Session.Start\nexit\n');
+            child.waitExit();
+            m = child.stdout.str.match(/uint32 (\d+)/);
+            if (m && parseInt(m[1]) > 0) { return { nodeId: parseInt(m[1]), env: this.env }; }
+            return null;
+        }
+
+        if (desktop.indexOf('KDE') != -1 || desktop.indexOf('PLASMA') != -1) {
+            child = require('child_process').execFile('/bin/sh', ['sh'], { env: this.env });
+            child.stdout.str = ''; child.stdout.on('data', function(c) { this.str += c.toString(); });
+            child.stdin.write(this.bins['dbus-send'] + ' --session --dest=org.kde.KWin --print-reply /ScreenCast org.kde.kwin.ScreenCast.streamOutput uint32:0 uint32:1\nexit\n');
+            child.waitExit();
+            m = child.stdout.str.match(/uint32 (\d+)/);
+            if (m && parseInt(m[1]) > 0) { return { nodeId: parseInt(m[1]), env: this.env }; }
+        }
+        return null;
+    };
 }
 
 module.exports = WaylandPortal;

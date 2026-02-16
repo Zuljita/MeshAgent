@@ -151,6 +151,8 @@ void uinput_init()
 	ioctl(g_uinput_fd, UI_SET_EVBIT, EV_ABS);
 	ioctl(g_uinput_fd, UI_SET_ABSBIT, ABS_X);
 	ioctl(g_uinput_fd, UI_SET_ABSBIT, ABS_Y);
+	ioctl(g_uinput_fd, UI_SET_EVBIT, EV_REL);
+	ioctl(g_uinput_fd, UI_SET_RELBIT, REL_WHEEL);
 
 	memset(&uidev, 0, sizeof(uidev));
 	snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "MeshCentral Virtual Input");

@@ -74,6 +74,8 @@ typedef struct xkb_struct
 
 extern x11tst_struct *x11tst_exports;
 extern xkb_struct* xkb_exports;
+void uinput_init();
+void uinput_close();
 
 enum MOUSE_EVENTS {
 	MOUSEEVENTF_LEFTDOWN = 		0x0002,
